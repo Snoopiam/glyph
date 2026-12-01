@@ -453,6 +453,17 @@ fn section_head(ui: &mut Ui, icon: &str, title: &str, sub: &str, button: Option<
     hit
 }
 
+fn footer_button(ui: &mut Ui, primary: bool, icon: &str, label: &str) -> egui::Response {
+    let p = p();
+    let on = ui.is_enabled();
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    let hov = resp.hovered() && on;
+    let (fill, fg) = if primary { (if hov { theme::lerp(p.accent, Color32::WHITE, 0.12) } else { p.accent }, p.on_accent) } else { (if hov { p.card_hi } else { p.card }, p.text) };
+    ui.painter().rect(r, p.rs(), if on { fill } else { fill.gamma_multiply(0.5) }, if primary { Stroke::NONE } else { Stroke::new(1.0_f32, p.line) }, StrokeKind::Inside);
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{icon}  {label}"), theme::bf(13.5), if on { fg } else { fg.gamma_multiply(0.45) });
+    resp
+}
+
 fn panel_frame() -> egui::Frame {
     let p = p();
     egui::Frame::new().fill(p.side).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.line)).inner_margin(Margin::same(12))
@@ -922,7 +933,7 @@ impl App {
         panel_frame().show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             // footer (Apply / Export) stays pinned; everything above it scrolls
-            let body_h = (ui.available_height() - 56.0).max(120.0);
+            let body_h = (ui.available_height() - 104.0).max(120.0);
             egui::ScrollArea::vertical().id_salt("ie_insp").max_height(body_h).auto_shrink([false, false]).show(ui, |ui| {
                 let st = &mut self.studio;
                 let n = st.selected();
@@ -1064,11 +1075,11 @@ impl App {
             ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, p.line));
             ui.add_space(10.0);
             let has = self.studio.output().is_some();
+            // full-width, stacked: the panel is too narrow for both labels side by side
             ui.add_enabled_ui(has, |ui| {
-                ui.horizontal(|ui| {
-                    apply = theme::code_hint(theme::button(ui, Kind::Primary, ph::TARGET, "Apply to Target…"), "editor.apply id=").clicked();
-                    export_png = theme::code_hint(theme::button(ui, Kind::Secondary, ph::IMAGE, "Export PNG"), "editor.export format=png path=").clicked();
-                });
+                ui.spacing_mut().item_spacing.y = 6.0;
+                apply = theme::code_hint(footer_button(ui, true, ph::TARGET, "Apply to Target…"), "editor.apply id=").clicked();
+                export_png = theme::code_hint(footer_button(ui, false, ph::IMAGE, "Export PNG"), "editor.export format=png path=").clicked();
             });
         });
         if gen {

@@ -556,9 +556,7 @@ impl App {
                     if collapsed {
                         ui.add_space(9.0);
                     }
-                    let (tile, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                    ui.painter().rect(tile, CornerRadius::same(9), p.card_hi, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(tile.shrink(5.0)), |ui| crate::brand::mark(ui, 22.0, p.text));
+                    crate::brand::monogram(ui, 28.0);
                     if !collapsed {
                         ui.add_space(4.0);
                         ui.vertical(|ui| {
@@ -694,7 +692,8 @@ impl App {
                         (_, Page::Profiles) => self.sel_profile.and_then(|i| self.store.profiles.get(i)).map(|pr| pr.name.clone()),
                         _ => None,
                     };
-                    let mut parts: Vec<String> = vec![self.store.personal.name.clone()];
+                    // Overview is the root; sub-pages read  ‹ Overview › Apps › Chrome
+                    let mut parts: Vec<String> = vec!["Overview".into()];
                     if self.page == Page::Settings {
                         parts.push("Settings".into());
                     }

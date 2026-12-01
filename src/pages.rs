@@ -47,7 +47,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.set_width(ui.available_width() - 4.0);
             self.hero(ui);
-            ui.add_space(16.0);
+            ui.add_space(22.0);
             let custom = self.store.changes.len();
             let pending = self.pending.len();
             let stats = [
@@ -89,19 +89,23 @@ impl App {
             });
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.add_space(16.0);
-            let right_w = 300.0;
-            let left_w = ui.available_width() - right_w - 16.0;
+            // two columns, 16px gap: Jump in + Recent icons (68%) | Health + Recent activity (32%)
+            let gap = 16.0;
+            let left_w = ((ui.available_width() - gap) * 0.68).floor();
+            let right_w = ui.available_width() - gap - left_w;
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.spacing_mut().item_spacing.x = gap;
                 ui.vertical(|ui| {
                     ui.set_width(left_w);
-                    ui.spacing_mut().item_spacing.y = 14.0;
+                    ui.spacing_mut().item_spacing.y = 16.0;
                     self.jump_cards(ui);
                     self.recent_card(ui);
                 });
                 ui.vertical(|ui| {
                     ui.set_width(right_w);
+                    ui.spacing_mut().item_spacing.y = 16.0;
                     self.status_card(ui);
+                    self.activity_card(ui);
                 });
             });
             ui.add_space(24.0);
@@ -123,47 +127,51 @@ impl App {
         ui.painter().rect_stroke(r, p.r(), Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
         let mut go = None;
         let mut snapshot = false;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink2(vec2(26.0, 20.0))), |ui| {
-            ui.horizontal_centered(|ui| {
-                crate::app::logo(ui, 112.0);
-                ui.add_space(14.0);
-                ui.vertical(|ui| {
-                    ui.add_space(18.0);
-                    ui.label(btxt(&self.store.personal.name, 34.0, p.text));
-                    ui.label(txt("Icon Studio & Customizer for Windows", 15.0, p.sub));
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if theme::code_hint(theme::button(ui, Kind::Primary, ph::MAGIC_WAND, "Open Icon Editor"), "nav.editor").clicked() {
-                            go = Some("nav.editor");
-                        }
-                        if theme::code_hint(theme::button(ui, Kind::Secondary, ph::SQUARES_FOUR, "Browse Apps"), "nav.apps").clicked() {
-                            go = Some("nav.apps");
-                        }
-                    });
+        // left block (badge + title) and right block (restore point) both sit on the banner's midline
+        let inner = r.shrink2(vec2(28.0, 0.0));
+        let card_w = 252.0;
+        let left = Rect::from_min_max(inner.min, pos2(inner.max.x - card_w - 24.0, inner.max.y));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)), |ui| {
+            let badge = crate::brand::app_icon_texture(ui.ctx());
+            ui.add(egui::Image::new((badge.id(), vec2(112.0, 112.0))));
+            ui.add_space(18.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(((left.height() - 118.0) / 2.0).max(0.0)); // title block (~118pt) on the banner's midline
+                ui.label(btxt(&self.store.personal.name, 36.0, p.text).extra_letter_spacing(-36.0 * 0.03));
+                ui.label(txt("Icon Studio & Customizer for Windows", 15.0, p.sub));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if theme::code_hint(theme::button(ui, Kind::Primary, ph::MAGIC_WAND, "Open Icon Editor"), "nav.editor").clicked() {
+                        go = Some("nav.editor");
+                    }
+                    if theme::code_hint(theme::button(ui, Kind::Secondary, ph::SQUARES_FOUR, "Browse Apps"), "nav.apps").clicked() {
+                        go = Some("nav.apps");
+                    }
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let fill = Color32::from_rgba_unmultiplied(p.card.r(), p.card.g(), p.card.b(), 225);
-                    ui.set_max_width(264.0);
-                    egui::Frame::new().fill(fill).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.line)).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.set_width(220.0);
-                        ui.label(btxt("RESTORE POINT", 11.0, p.faint).extra_letter_spacing(0.8));
-                        match self.store.last_backup {
-                            Some(t) => {
-                                ui.label(btxt(format!("{}  Saved {}", ph::SHIELD_CHECK, state::ago(t)), 15.0, p.ok));
-                                ui.label(txt("Every change can be undone.", 12.5, p.sub));
-                            }
-                            None => {
-                                ui.label(btxt(format!("{}  None yet", ph::SHIELD_WARNING), 15.0, p.warn));
-                                ui.label(txt("Save one before your first change.", 12.5, p.sub));
-                            }
-                        }
-                        ui.add_space(4.0);
-                        let has = self.store.last_backup.is_some();
-                        snapshot = theme::button(ui, if has { Kind::Secondary } else { Kind::Warn }, ph::FLOPPY_DISK, if has { "Update" } else { "Create now" }).clicked();
-                        });
-                    });
-                });
+            });
+        });
+        let card = Rect::from_center_size(pos2(inner.max.x - card_w / 2.0, r.center().y), vec2(card_w, 124.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+            let fill = Color32::from_rgba_unmultiplied(p.card.r(), p.card.g(), p.card.b(), 225);
+            egui::Frame::new().fill(fill).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.line)).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
+                ui.set_width(card_w - 32.0);
+                ui.set_height(124.0 - 28.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(btxt("RESTORE POINT", 11.0, p.faint).extra_letter_spacing(0.8));
+                match self.store.last_backup {
+                    Some(t) => {
+                        ui.label(btxt(format!("{}  Saved {}", ph::SHIELD_CHECK, state::ago(t)), 15.0, p.ok));
+                        ui.label(txt("Every change can be undone.", 12.5, p.sub));
+                    }
+                    None => {
+                        ui.label(btxt(format!("{}  None yet", ph::SHIELD_WARNING), 15.0, p.warn));
+                        ui.label(txt("Save one before your first change.", 12.5, p.sub));
+                    }
+                }
+                ui.add_space(4.0);
+                let has = self.store.last_backup.is_some();
+                snapshot = theme::button(ui, if has { Kind::Secondary } else { Kind::Warn }, ph::FLOPPY_DISK, if has { "Update" } else { "Create now" }).clicked();
             });
         });
         if snapshot {
@@ -194,13 +202,14 @@ impl App {
                 for (c, (icon, title, sub, code)) in cols.iter_mut().zip(row) {
                     let (r, resp) = c.allocate_exact_size(vec2(c.available_width(), 84.0), Sense::click());
                     let hov = resp.hovered();
-                    c.painter().rect(r, p.r(), if hov { p.card_hi } else { p.card }, Stroke::new(1.0_f32, if hov { p.accent.gamma_multiply(0.6) } else { p.line }), StrokeKind::Inside);
+                    let c_painter = c.painter_at(r);
+                    c_painter.rect(r, p.r(), if hov { p.card_hi } else { p.card }, Stroke::new(1.0_f32, if hov { p.accent.gamma_multiply(0.6) } else { p.line }), StrokeKind::Inside);
                     let ir = Rect::from_min_size(r.min + vec2(16.0, 21.0), vec2(42.0, 42.0));
-                    c.painter().rect_filled(ir, CornerRadius::same(11), p.accent_soft);
-                    c.painter().text(ir.center(), Align2::CENTER_CENTER, *icon, f(21.0), p.accent);
-                    c.painter().text(pos2(r.left() + 72.0, r.top() + 32.0), Align2::LEFT_CENTER, *title, theme::bf(15.0), p.text);
-                    c.painter().text(pos2(r.left() + 72.0, r.top() + 54.0), Align2::LEFT_CENTER, elide(sub, ((r.width() - 90.0) / 6.6).max(8.0) as usize), f(12.5), p.sub);
-                    c.painter().text(r.right_top() + vec2(-18.0, 18.0), Align2::CENTER_CENTER, ph::ARROW_UP_RIGHT, f(14.0), if hov { p.accent } else { p.faint });
+                    c_painter.rect_filled(ir, CornerRadius::same(11), p.accent_soft);
+                    c_painter.text(ir.center(), Align2::CENTER_CENTER, *icon, f(21.0), p.accent);
+                    c_painter.text(pos2(r.left() + 72.0, r.top() + 32.0), Align2::LEFT_CENTER, *title, theme::bf(15.0), p.text);
+                    c_painter.text(pos2(r.left() + 72.0, r.top() + 54.0), Align2::LEFT_CENTER, elide(sub, ((r.width() - 90.0) / 6.6).max(8.0) as usize), f(12.5), p.sub);
+                    c_painter.text(r.right_top() + vec2(-18.0, 18.0), Align2::CENTER_CENTER, ph::ARROW_UP_RIGHT, f(14.0), if hov { p.accent } else { p.faint });
                     if theme::code_hint(resp.on_hover_cursor(egui::CursorIcon::PointingHand), code).clicked() {
                         go = Some(*code);
                     }
@@ -293,14 +302,20 @@ impl App {
             if status_row(ui, "Shortcuts", &sc, "Check") {
                 self.repair_shortcuts();
             }
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.label(btxt("Recent activity", 13.5, p.text));
+        });
+    }
+
+    fn activity_card(&mut self, ui: &mut Ui) {
+        let p = p();
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(txt(ph::CLOCK_COUNTER_CLOCKWISE, 19.0, p.accent));
+                ui.label(btxt("Recent activity", 16.0, p.text));
+            });
             if self.store.activity.is_empty() {
                 ui.label(txt("Changes, profiles and Icon Guard fixes show up here.", 12.5, p.sub));
             }
-            for a in self.store.activity.iter().take(4) {
+            for a in self.store.activity.iter().take(5) {
                 ui.horizontal(|ui| {
                     ui.label(txt(&a.glyph, 14.0, p.accent));
                     ui.label(txt(elide(&a.text, 26), 12.5, p.text));
