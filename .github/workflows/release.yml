@@ -48,8 +48,9 @@ jobs:
           Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip" -Force
 
           # installer: the app renders its own icon, Inno Setup builds the per-user setup
-          & "$bin/glyph.exe" --export-icon "$dist/glyph.ico"
-          if ($LASTEXITCODE -ne 0) { throw "icon export failed" }
+          # glyph.exe is a windowed app: & wouldn't wait for it or set $LASTEXITCODE
+          $p = Start-Process -FilePath "$bin/glyph.exe" -ArgumentList "--export-icon", "`"$dist\glyph.ico`"" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$dist\glyph.ico")) { throw "icon export failed ($($p.ExitCode))" }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
