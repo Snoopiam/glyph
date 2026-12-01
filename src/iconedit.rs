@@ -255,6 +255,56 @@ fn mix(a: C3, b: C3, t: f32) -> C3 {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
+fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Binary dilate (grow = true) or erode with a square of radius r.
+fn morph(m: &[bool], n: usize, r: i64, grow: bool) -> Vec<bool> {
+    let get = |x: i64, y: i64| if x < 0 || y < 0 || x >= n as i64 || y >= n as i64 { !grow } else { m[y as usize * n + x as usize] };
+    (0..n * n)
+        .map(|i| {
+            let (x, y) = ((i % n) as i64, (i / n) as i64);
+            let mut any = false;
+            let mut all = true;
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let v = get(x + dx, y + dy);
+                    any |= v;
+                    all &= v;
+                }
+            }
+            if grow { any } else { all }
+        })
+        .collect()
+}
+
+/// Edge pixels with at least `min` neighbours inside a (2r+1)² window; isolated dots are dropped.
+fn despeckle(m: &[bool], n: usize, r: i64, min: usize) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    for y in 0..n as i64 {
+        for x in 0..n as i64 {
+            if !m[y as usize * n + x as usize] {
+                continue;
+            }
+            let mut c = 0;
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let (xx, yy) = (x + dx, y + dy);
+                    if xx >= 0 && yy >= 0 && xx < n as i64 && yy < n as i64 && m[yy as usize * n + xx as usize] {
+                        c += 1;
+                    }
+                }
+            }
+            if c > min {
+                out.push((x as usize, y as usize));
+            }
+        }
+    }
+    out
+}
+
 fn scale3(a: C3, k: f32) -> C3 {
     [(a[0] * k).min(1.0), (a[1] * k).min(1.0), (a[2] * k).min(1.0)]
 }
@@ -491,7 +541,13 @@ fn mesh(src: &RgbaImage, acc: C3, s: f32, seed: u32) -> RgbaImage {
     let n = src.width() as usize;
     let nf = n as f32;
     let j = |k: u32| hash(seed.wrapping_add(k)) * 30.0;
-    let cols = [hue(acc, j(1) * 0.3, 0.9, 0.58), hue(acc, -16.0 + j(2) * 0.3, 0.95, 0.66), hue(acc, 16.0 + j(3) * 0.3, 0.88, 0.46), hue(acc, -34.0 + j(4) * 0.3, 0.9, 0.6)];
+    // the default blue accent gets the exact Sapphire palette (#0A84FF, #38BDF8, #1D4ED8, #22D3EE)
+    let sapphire = (to_hsl(acc).0 - 211.0).abs() < 12.0 && to_hsl(acc).1 > 0.6;
+    let cols = if sapphire {
+        [c3([10, 132, 255]), c3([56, 189, 248]), c3([29, 78, 216]), c3([34, 211, 238])]
+    } else {
+        [hue(acc, j(1) * 0.3, 0.9, 0.58), hue(acc, -16.0 + j(2) * 0.3, 0.95, 0.66), hue(acc, 16.0 + j(3) * 0.3, 0.88, 0.46), hue(acc, -34.0 + j(4) * 0.3, 0.9, 0.6)]
+    };
     let (p1, p2) = (hash(seed) * 6.0, hash(seed + 9) * 6.0);
     let a = alpha(src);
     let glow = blur(&a, n, (nf * 0.04) as usize);
@@ -512,7 +568,10 @@ fn mesh(src: &RgbaImage, acc: C3, s: f32, seed: u32) -> RgbaImage {
     for (i, px) in src.pixels().enumerate() {
         let (u, v) = (((i % n) as f32 + 0.5) / nf, ((i / n) as f32 + 0.5) / nf);
         let orig = c3([px.0[0], px.0[1], px.0[2]]);
-        cv.over(i, mix(orig, mesh_at(u, v), s), a[i]);
+        // near-white, low-saturation detail (a cloud, a page) stays white so symbols keep their contrast
+        let (_, sat, light) = to_hsl(orig);
+        let keep = smooth(0.72, 0.9, light) * (1.0 - smooth(0.25, 0.5, sat));
+        cv.over(i, mix(orig, mesh_at(u, v), s * (1.0 - keep)), a[i]);
     }
     cv.image()
 }
@@ -536,7 +595,9 @@ fn skeuo(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
         let mut c = scale3(metal, k);
         let d = sd_rrect(u, v, (inset, inset, 1.0 - inset, 1.0 - inset), 0.2) * nf;
         if d > -4.0 {
-            c = if v < 0.5 { mix(c, [1.0; 3], 0.5 * s) } else { scale3(c, 1.0 - 0.35 * s) };
+            // rim: highlight fades smoothly into shade, no seam at mid height
+            let t = smooth(0.2, 0.8, v);
+            c = mix(mix(c, [1.0; 3], 0.5 * s), scale3(c, 1.0 - 0.35 * s), t);
         }
         cv.over(i, c, tile[i]);
         // studio gloss on the top half
@@ -581,6 +642,10 @@ fn neu(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
     let ba = blur(&a, n, (nf * 0.01) as usize + 1);
     let o = (d / 2).max(1);
     let (sd, sl) = (shifted(&ba, n, o, o), shifted(&ba, n, -o, -o));
+    let lum: Vec<f32> = icon.pixels().map(|p| (0.3 * p.0[0] as f32 + 0.59 * p.0[1] as f32 + 0.11 * p.0[2] as f32) / 255.0 * (p.0[3] as f32 / 255.0)).collect();
+    let lumb = blur(&lum, n, (nf * 0.004) as usize + 1);
+    let lb = |x: usize, y: usize| lumb[y * n + x];
+    let eo = ((nf * 0.006) as usize).max(1);
     for y in 0..n {
         for x in 0..n {
             let i = y * n + x;
@@ -590,6 +655,14 @@ fn neu(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
             cv.over(i, scale3(base, 0.95), a[i]);
             cv.over(i, dark, a[i] * (1.0 - sd(x, y)) * 0.9);
             cv.over(i, [1.0; 3], a[i] * (1.0 - sl(x, y)) * 0.8);
+            // inner detail (e.g. a white cloud on a folder) as raised relief, lit from the top-left
+            let e = (lb(x.saturating_sub(eo), y.saturating_sub(eo)) - lb((x + eo).min(n - 1), (y + eo).min(n - 1))) * 2.4 * (0.4 + s);
+            cv.over(i, [1.0; 3], (lum[i] - 0.55).max(0.0) * 0.35 * a[i]);
+            if e > 0.0 {
+                cv.over(i, [1.0; 3], (e * a[i]).min(0.85));
+            } else {
+                cv.over(i, dark, (-e * a[i]).min(0.85));
+            }
         }
     }
     cv.image()
@@ -598,28 +671,31 @@ fn neu(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
 fn line(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
     let n = src.width() as usize;
     let a = alpha(src);
+    // Sobel on a lightly blurred luminance: fewer stray interior dots from noise and dithering
     let lum: Vec<f32> = src.pixels().map(|p| (0.3 * p.0[0] as f32 + 0.59 * p.0[1] as f32 + 0.11 * p.0[2] as f32) / 255.0).collect();
-    let at = |v: &Vec<f32>, x: i64, y: i64| if x < 0 || y < 0 || x >= n as i64 || y >= n as i64 { 0.0 } else { v[y as usize * n + x as usize] };
-    let mut edges = vec![];
+    let lum = blur(&lum, n, (n / 256).max(1));
+    let at = |v: &[f32], x: i64, y: i64| if x < 0 || y < 0 || x >= n as i64 || y >= n as i64 { 0.0 } else { v[y as usize * n + x as usize] };
+    let mut mask = vec![false; n * n];
     for y in 0..n as i64 {
         for x in 0..n as i64 {
-            let here = at(&a, x, y);
-            if here < 0.5 {
+            if at(&a, x, y) < 0.5 {
                 continue;
             }
             let outline = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dy)| at(&a, x + dx, y + dy) < 0.5);
-            // Sobel on luminance picks up inner detail lines
             let gx = at(&lum, x + 1, y - 1) + 2.0 * at(&lum, x + 1, y) + at(&lum, x + 1, y + 1) - at(&lum, x - 1, y - 1) - 2.0 * at(&lum, x - 1, y) - at(&lum, x - 1, y + 1);
             let gy = at(&lum, x - 1, y + 1) + 2.0 * at(&lum, x, y + 1) + at(&lum, x + 1, y + 1) - at(&lum, x - 1, y - 1) - 2.0 * at(&lum, x, y - 1) - at(&lum, x + 1, y - 1);
-            if outline || gx.hypot(gy) > 0.9 {
-                edges.push((x, y));
-            }
+            mask[y as usize * n + x as usize] = outline || gx.hypot(gy) > 0.6;
         }
     }
+    // morphological closing bridges small gaps, then lone specks are dropped
+    let k = (n / 128).max(1) as i64;
+    let mask = morph(&morph(&mask, n, k, true), n, k, false);
+    let edges = despeckle(&mask, n, (n / 64).max(2) as i64, 6);
     let w = n as f32 * (0.007 + 0.013 * s);
     let r = (w / 2.0 + 1.0).ceil() as i64;
     let mut cov = vec![0.0f32; n * n];
     for (ex, ey) in edges {
+        let (ex, ey) = (ex as i64, ey as i64);
         for dy in -r..=r {
             for dx in -r..=r {
                 let (x, y) = (ex + dx, ey + dy);
@@ -673,6 +749,77 @@ mod tests {
             assert_eq!((out.width(), out.height()), (96, 96));
             assert!(out.pixels().filter(|p| p.0[3] > 200).count() > 50, "{st:?} is empty");
         }
+    }
+
+    /// Blue rounded "folder" with a white "cloud" in the middle, like the OneDrive folder icon.
+    fn cloud_folder(n: u32) -> RgbaImage {
+        let mut im = RgbaImage::new(n, n);
+        let nf = n as f32;
+        for (x, y, px) in im.enumerate_pixels_mut() {
+            let (u, v) = ((x as f32 + 0.5) / nf, (y as f32 + 0.5) / nf);
+            if sd_rrect(u, v, (0.12, 0.2, 0.88, 0.85), 0.08) < 0.0 {
+                *px = image::Rgba([40, 140, 230, 255]);
+                if (u - 0.5).hypot((v - 0.55) * 1.4) < 0.17 {
+                    *px = image::Rgba([255, 255, 255, 255]);
+                }
+            }
+        }
+        im
+    }
+
+    fn req(style: Style) -> StyleRequest {
+        StyleRequest { style, strength: 1.0, accent: [10, 132, 255], prompt: String::new(), seed: 1 }
+    }
+
+    fn luma(p: &image::Rgba<u8>) -> f32 {
+        0.3 * p.0[0] as f32 + 0.59 * p.0[1] as f32 + 0.11 * p.0[2] as f32
+    }
+
+    #[test]
+    fn mesh_is_sapphire_and_keeps_white_symbols() {
+        let out = LocalShader.stylize(&cloud_folder(128), &req(Style::Mesh)).unwrap();
+        let cloud = out.get_pixel(64, 70).0;
+        assert!(cloud.iter().take(3).all(|&c| c > 225), "white cloud stays white: {cloud:?}");
+        let body = out.get_pixel(30, 40).0;
+        assert!(body[2] > body[0] + 80 && body[2] > 180, "folder body is blue, not pink/coral: {body:?}");
+    }
+
+    #[test]
+    fn neumorphism_keeps_inner_detail_as_relief() {
+        let pre = preprocess(&cloud_folder(128), &Prep { scale: 1.0, ..Default::default() });
+        let out = LocalShader.stylize(&imageops::resize(&pre, 256, 256, imageops::FilterType::Triangle), &req(Style::Neu)).unwrap();
+        // icon is placed at 46% size in the centre; the cloud must still read against the folder
+        let (cloud, body) = (luma(out.get_pixel(128, 132)), luma(out.get_pixel(128 - 40, 128 - 20)));
+        assert!((cloud - body).abs() > 8.0, "cloud {cloud} vs folder {body} should differ");
+    }
+
+    #[test]
+    fn skeuomorphism_rim_has_no_mid_height_seam() {
+        let out = LocalShader.stylize(&cloud_folder(256), &req(Style::Skeuo)).unwrap();
+        let x = (256.0 * 0.09) as u32 + 2; // on the left rim of the metal tile
+        let col: Vec<f32> = (90..170).map(|y| luma(out.get_pixel(x, y))).collect();
+        let jump = col.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(jump < 30.0, "rim shading jumps by {jump} between rows");
+    }
+
+    #[test]
+    fn line_closes_gaps_and_drops_specks() {
+        let mut im = RgbaImage::new(128, 128);
+        for y in 20..108 {
+            for x in 20..108 {
+                im.put_pixel(x, y, image::Rgba([200, 200, 200, 255]));
+            }
+        }
+        for k in 0..40u32 {
+            // speckle noise inside the shape
+            let (x, y) = (30 + (k * 37) % 68, 30 + (k * 53) % 68);
+            im.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+        }
+        let out = LocalShader.stylize(&im, &req(Style::Line)).unwrap();
+        let inside = (40..88).flat_map(|y| (40..88).map(move |x| (x, y))).filter(|&(x, y)| out.get_pixel(x, y).0[3] > 60).count();
+        assert!(inside < 40, "{inside} stray interior pixels");
+        let edge = (20..108).filter(|&y| out.get_pixel(20, y).0[3] > 60).count();
+        assert!(edge > 80, "outline is continuous ({edge}/88 rows)");
     }
 
     #[test]

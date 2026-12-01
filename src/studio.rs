@@ -434,10 +434,23 @@ fn backdrop(painter: &egui::Painter, r: Rect, kind: usize, cell: f32) {
     }
 }
 
-fn cap(ui: &mut Ui, s: &str) {
+/// Inspector section title with a one-line explainer and an optional small button on the right.
+fn section_head(ui: &mut Ui, icon: &str, title: &str, sub: &str, button: Option<&str>) -> bool {
+    let p = p();
+    let mut hit = false;
     ui.add_space(10.0);
-    ui.label(btxt(s, 11.0, p().faint).extra_letter_spacing(0.8));
-    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(txt(icon, 13.0, p.accent));
+        ui.label(btxt(title, 11.5, p.text).extra_letter_spacing(0.8));
+        if let Some(b) = button {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                hit = ui.add(egui::Button::new(txt(format!("{}  {b}", ph::ARROW_COUNTER_CLOCKWISE), 12.0, p.sub)).frame(false)).on_hover_text("Back to default adjustments on the selected artboards").clicked();
+            });
+        }
+    });
+    ui.label(txt(sub, 11.5, p.faint));
+    ui.add_space(4.0);
+    hit
 }
 
 fn panel_frame() -> egui::Frame {
@@ -812,12 +825,10 @@ impl App {
 
         // floating tool pill (top)
         let any = st.selected() > 0;
-        let all = |f: fn(&Prep) -> bool, st: &Studio| any && st.boards.iter().filter(|b| b.sel).all(|b| f(&b.prep));
-        let tools: [(&str, &str, bool, bool, &str); 5] = [
+        let tools: [(&str, &str, bool, bool, &str); 4] = [
             (ph::CURSOR, "Select", st.tool == 0, true, ""),
             (ph::ARROWS_OUT_SIMPLE, "Scale", st.tool == 1, true, "editor.adjust scale="),
-            (ph::SQUARE, "Squircle", all(|p| p.squircle, st), any, "editor.adjust squircle=true scope=selected"),
-            (ph::ERASER, "Remove BG", all(|p| p.remove_bg, st), any, "editor.adjust remove_bg=true scope=selected"),
+            (ph::CORNERS_OUT, "Fit View", false, !st.boards.is_empty(), ""),
             (ph::EXPORT, "Export .ICO", false, any, "editor.export format=ico scope=selected path="),
         ];
         let bw = 74.0;
@@ -839,9 +850,8 @@ impl App {
             painter.text(br.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, *label, f(11.0), if *on { p.accent } else { p.sub });
             let hint = match k {
                 0 => "Select (V)",
-                1 => "Scale / padding: drag up or down on an artboard (S)",
-                2 => "Squircle mask on the selected artboards",
-                3 => "Remove the solid background on the selected artboards",
+                1 => "Drag up/down on artboard to resize icon padding (S)",
+                2 => "Fit all artboards in view",
                 _ => "Export the selected artboards as .ico",
             };
             if theme::code_hint(r.on_hover_text(hint), code).clicked() && *enabled {
@@ -851,20 +861,13 @@ impl App {
         match tool_hit {
             Some(0) => st.tool = 0,
             Some(1) => st.tool = 1,
-            Some(2) => {
-                let v = !all(|p| p.squircle, st);
-                st.boards.iter_mut().filter(|b| b.sel).for_each(|b| b.prep.squircle = v);
-            }
-            Some(3) => {
-                let v = !all(|p| p.remove_bg, st);
-                st.boards.iter_mut().filter(|b| b.sel).for_each(|b| b.prep.remove_bg = v);
-            }
-            Some(4) => acts.push(CanvasAct::ExportIco),
+            Some(2) => st.fit(rect.size()),
+            Some(3) => acts.push(CanvasAct::ExportIco),
             _ => {}
         }
 
         // status pill (bottom): zoom, counts, before/after, backdrop
-        let bar = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 30.0), vec2(470.0, 36.0));
+        let bar = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 30.0), vec2(420.0, 36.0));
         painter.rect(bar, CornerRadius::same(18), p.card, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
         let mut x = bar.left() + 10.0;
         let mut btn = |painter: &egui::Painter, w: f32, text: String, on: bool, id: &str, hint: &str| -> bool {
@@ -887,9 +890,6 @@ impl App {
         }
         if btn(&painter, 26.0, ph::PLUS.into(), false, "zi", "Zoom in") {
             st.zoom_at(rect.min, center, 1.2);
-        }
-        if btn(&painter, 46.0, format!("{} Fit", ph::CORNERS_OUT), false, "fit", "Fit all artboards") {
-            st.fit(rect.size());
         }
         let n = st.boards.len();
         let counts = format!("{} {n} artboard{}  ·  {} selected", ph::STACK, if n == 1 { "" } else { "s" }, st.selected());
@@ -921,7 +921,9 @@ impl App {
         let mut export_png = false;
         panel_frame().show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            egui::ScrollArea::vertical().id_salt("ie_insp").auto_shrink([false, false]).show(ui, |ui| {
+            // footer (Apply / Export) stays pinned; everything above it scrolls
+            let body_h = (ui.available_height() - 56.0).max(120.0);
+            egui::ScrollArea::vertical().id_salt("ie_insp").max_height(body_h).auto_shrink([false, false]).show(ui, |ui| {
                 let st = &mut self.studio;
                 let n = st.selected();
                 ui.horizontal(|ui| {
@@ -933,7 +935,7 @@ impl App {
                     };
                     ui.label(btxt(title, 14.5, p.text));
                 });
-                cap(ui, "STYLE PRESETS");
+                section_head(ui, ph::SPARKLE, "STYLE GENERATOR", "Cards apply at once · Generate rolls a new variation", None);
                 for (k, s) in Style::ALL.iter().enumerate() {
                     let on = st.style == *s;
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
@@ -948,6 +950,7 @@ impl App {
                     let code = format!("editor.stylize style={}", crate::actions::style_code(*s));
                     if theme::code_hint(resp.on_hover_text(s.blurb()).on_hover_cursor(egui::CursorIcon::PointingHand), &code).clicked() {
                         st.style = *s;
+                        gen = n > 0 && !st.busy(); // a card applies straight away
                     }
                     ui.add_space(4.0);
                 }
@@ -975,12 +978,43 @@ impl App {
                     ui.put(Rect::from_center_size(r.left_center() + vec2(24.0, 0.0), vec2(16.0, 16.0)), egui::Spinner::new().size(16.0).color(Color32::WHITE));
                 }
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}  {label}", ph::SPARKLE), theme::bf(14.0), if ready || busy { Color32::WHITE } else { p.faint });
-                gen = theme::code_hint(resp, &format!("editor.stylize style={}", crate::actions::style_code(st.style))).clicked() && ready;
+                gen |= theme::code_hint(resp, &format!("editor.stylize style={}", crate::actions::style_code(st.style))).clicked() && ready;
                 if st.cur().is_some_and(|b| b.after.is_some() && b.gen_prep.as_ref() != Some(&b.prep)) {
                     ui.label(txt(format!("{}  Adjusted since the last Generate", ph::INFO), 12.0, p.warn));
                 }
 
-                cap(ui, "ADJUSTMENTS");
+                ui.add_space(4.0);
+                ui.label(btxt("Variations", 12.5, p.text));
+                if let Some(b) = st.cur_mut() {
+                    if b.history.is_empty() {
+                        ui.label(txt("Each Generate adds one here. Click to bring it back.", 12.0, p.sub));
+                    }
+                    let mut pick = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for (k, t) in b.hist_tex.iter().enumerate() {
+                            let (r, resp) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
+                            backdrop(&ui.painter().with_clip_rect(r), r, 0, 6.0);
+                            ui.painter().image(t.id(), r.shrink(3.0), UV, Color32::WHITE);
+                            let sel = b.after.as_ref() == Some(&b.history[k].0);
+                            ui.painter().rect_stroke(r, CornerRadius::same(6), Stroke::new(if sel { 2.0_f32 } else { 1.0_f32 }, if sel { p.accent } else { p.line }), StrokeKind::Inside);
+                            if resp.on_hover_text(b.history[k].1.name()).clicked() {
+                                pick = Some(k);
+                            }
+                        }
+                    });
+                    if let Some(k) = pick {
+                        b.after = Some(b.history[k].0.clone());
+                        b.stale = true;
+                    }
+                }
+                ui.add_space(6.0);
+                let has_board = st.cur().is_some();
+                if section_head(ui, ph::LIGHTNING, "LIVE ADJUSTMENTS", "Instant · no Generate needed", has_board.then_some("Reset")) {
+                    for b in st.boards.iter_mut().filter(|b| b.sel) {
+                        b.prep = Prep::default();
+                    }
+                }
                 let Some(old) = st.cur().map(|b| b.prep.clone()) else {
                     ui.label(txt("Add an artboard to adjust it.", 12.5, p.sub));
                     return;
@@ -1024,33 +1058,14 @@ impl App {
                     st.spread(&old, &np);
                 }
 
-                cap(ui, "VARIATIONS");
-                if let Some(b) = st.cur_mut() {
-                    if b.history.is_empty() {
-                        ui.label(txt("Each Generate adds one here. Click to bring it back.", 12.0, p.sub));
-                    }
-                    let mut pick = None;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        for (k, t) in b.hist_tex.iter().enumerate() {
-                            let (r, resp) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
-                            backdrop(&ui.painter().with_clip_rect(r), r, 0, 6.0);
-                            ui.painter().image(t.id(), r.shrink(3.0), UV, Color32::WHITE);
-                            let sel = b.after.as_ref() == Some(&b.history[k].0);
-                            ui.painter().rect_stroke(r, CornerRadius::same(6), Stroke::new(if sel { 2.0_f32 } else { 1.0_f32 }, if sel { p.accent } else { p.line }), StrokeKind::Inside);
-                            if resp.on_hover_text(b.history[k].1.name()).clicked() {
-                                pick = Some(k);
-                            }
-                        }
-                    });
-                    if let Some(k) = pick {
-                        b.after = Some(b.history[k].0.clone());
-                        b.stale = true;
-                    }
-                }
-                ui.add_space(12.0);
-                let has = st.output().is_some();
-                ui.add_enabled_ui(has, |ui| {
+            });
+            ui.add_space(6.0);
+            let y = ui.cursor().top();
+            ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, p.line));
+            ui.add_space(10.0);
+            let has = self.studio.output().is_some();
+            ui.add_enabled_ui(has, |ui| {
+                ui.horizontal(|ui| {
                     apply = theme::code_hint(theme::button(ui, Kind::Primary, ph::TARGET, "Apply to Target…"), "editor.apply id=").clicked();
                     export_png = theme::code_hint(theme::button(ui, Kind::Secondary, ph::IMAGE, "Export PNG"), "editor.export format=png path=").clicked();
                 });
