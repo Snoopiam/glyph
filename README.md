@@ -3,7 +3,8 @@
 <h1 align="center">Glyph — Icon Studio & Customizer for Windows</h1>
 
 <p align="center">Restyle every icon on your PC: file types, This PC and Recycle Bin, special folders, apps, whole folder trees.<br>
-Free and open source (MIT). Native Rust, no account, nothing leaves your PC.</p>
+Free and open source (MIT). Native Rust, no account, nothing leaves your PC.<br>
+<a href="../../releases/latest">Download</a> · <a href="ROADMAP.md">Roadmap</a></p>
 
 <p align="center"><img src="docs/screenshots/overview.png" width="860" alt="Glyph's Overview: the sapphire G app icon, restore point, stats, jump-in cards and health"></p>
 
@@ -36,6 +37,8 @@ Free and open source (MIT). Native Rust, no account, nothing leaves your PC.</p>
 <p align="center"><img src="docs/screenshots/editor.png" width="860" alt="The Icon Editor canvas with three artboards, two restyled together"></p>
 
 ## AI engines (optional)
+
+<p align="center"><img src="docs/screenshots/ai-engines.png" width="860" alt="Settings, AI Engines: masked OpenAI and Fal.ai key fields saved to Windows Credential Manager, and the local ComfyUI address and workflow picker"></p>
 
 The five styles render offline with the built-in shader, no setup. For true 3D renders pick an
 engine in the Icon Editor: **OpenAI Image Edit** (`gpt-image-1`), **Fal.ai Flux** (image-to-image)
@@ -150,6 +153,12 @@ Inno Setup installer [`installer/glyph.iss`](installer/glyph.iss) into `Glyph-v0
 writes `.sha256` checksums and publishes a GitHub release. Running the workflow by hand builds the
 same files as artifacts without publishing. Locally: `glyph.exe --export-icon dist\glyph.ico`, then
 `iscc /DAppVersion=0.1.1 installer\glyph.iss`.
+
+## Author
+
+Created by **[Snoopiam](https://github.com/Snoopiam)**. Source, releases and issues live at
+[github.com/Snoopiam/glyph](https://github.com/Snoopiam/glyph); where Glyph goes next (macOS, then
+Android icon packs) is in the [roadmap](ROADMAP.md).
 
 ## License
 

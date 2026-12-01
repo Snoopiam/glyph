@@ -743,6 +743,15 @@ impl App {
                     ui.label(btxt("Glyph", 22.0, p.text));
                     ui.label(txt(concat!("Version ", env!("CARGO_PKG_VERSION"), "  ·  MIT license"), 13.5, p.sub));
                     ui.label(txt("Free and open source. Made with Rust and egui. No account, no tracking, nothing locked.", 14.0, p.text));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(txt(format!("Created by {}", env!("CARGO_PKG_AUTHORS")), 13.5, p.sub));
+                        ui.label(txt("·", 13.5, p.faint));
+                        let link = ui.add(egui::Label::new(txt(format!("{}  {}", ph::GITHUB_LOGO, env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://")), 13.5, p.accent)).sense(Sense::click()));
+                        if link.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open on GitHub").clicked() {
+                            winsys::open_url(env!("CARGO_PKG_REPOSITORY"));
+                        }
+                    });
                 });
             });
         });
