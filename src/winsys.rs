@@ -620,6 +620,48 @@ pub fn register_uri(on: bool) {
     }
 }
 
+/// API keys live in Windows Credential Manager (generic credentials, this user only), never in
+/// Glyph's own files.
+pub fn cred_get(target: &str) -> Option<String> {
+    use windows::Win32::Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC};
+    unsafe {
+        let mut p: *mut CREDENTIALW = std::ptr::null_mut();
+        CredReadW(&HSTRING::from(target), CRED_TYPE_GENERIC, 0, &mut p).ok()?;
+        let c = &*p;
+        let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
+        CredFree(p as *const _);
+        String::from_utf8(blob).ok()
+    }
+}
+
+pub fn cred_set(target: &str, secret: &str) -> Result<(), String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Security::Credentials::{CredWriteW, CREDENTIALW, CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC};
+    let mut name = wide(target);
+    let mut user = wide("Glyph");
+    let mut blob = secret.as_bytes().to_vec();
+    let c = CREDENTIALW {
+        Flags: CRED_FLAGS(0),
+        Type: CRED_TYPE_GENERIC,
+        TargetName: PWSTR(name.as_mut_ptr()),
+        CredentialBlobSize: blob.len() as u32,
+        CredentialBlob: blob.as_mut_ptr(),
+        Persist: CRED_PERSIST_LOCAL_MACHINE,
+        UserName: PWSTR(user.as_mut_ptr()),
+        ..Default::default()
+    };
+    unsafe { CredWriteW(&c, 0) }.map_err(|e| e.message())
+}
+
+pub fn cred_clear(target: &str) -> Result<(), String> {
+    use windows::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
+    match unsafe { CredDeleteW(&HSTRING::from(target), CRED_TYPE_GENERIC, 0) } {
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult() => Ok(()),
+        Err(e) => Err(e.message()),
+    }
+}
+
 /// Explorer right-click entries, per user (HKCU, no admin): folders and every file type.
 const CTX_KEYS: [&str; 2] = [r"Directory\shell\Glyph", r"*\shell\Glyph"];
 
@@ -843,5 +885,18 @@ mod tests {
         assert!(!context_menu_at(&base));
         set_context_menu_at(&base, false, exe).unwrap(); // removing twice is fine
         let _ = r.delete_subkey_all(&base);
+    }
+
+    #[test]
+    fn credential_manager_round_trip() {
+        let t = format!("Glyph/test-{}", std::process::id());
+        assert_eq!(cred_get(&t), None);
+        cred_set(&t, "sk-test-123").unwrap();
+        assert_eq!(cred_get(&t).as_deref(), Some("sk-test-123"));
+        cred_set(&t, "sk-new").unwrap();
+        assert_eq!(cred_get(&t).as_deref(), Some("sk-new"), "Save replaces the old key");
+        cred_clear(&t).unwrap();
+        assert_eq!(cred_get(&t), None);
+        cred_clear(&t).unwrap(); // clearing twice is fine
     }
 }

@@ -33,6 +33,16 @@ Free and open source (MIT). Native Rust, no account, nothing leaves your PC.</p>
 
 <p align="center"><img src="docs/screenshots/editor.png" width="860" alt="The Icon Editor canvas with three artboards, two restyled together"></p>
 
+## AI engines (optional)
+
+The five styles render offline with the built-in shader, no setup. For true 3D renders pick an
+engine in the Icon Editor: **OpenAI Image Edit** (`gpt-image-1`), **Fal.ai Flux** (image-to-image)
+or **Local ComfyUI**. Add keys in Settings → AI Engines; they are stored as Windows credentials
+(`Glyph/openai`, `Glyph/fal`), never in Glyph's files. ComfyUI uses a built-in img2img graph with
+your first checkpoint, or your own API-format workflow with `{{image}}`, `{{prompt}}`,
+`{{denoise}}` and `{{seed}}` placeholders. Each engine gets the style's prompt plus your Prompt
+modifier and Style strength. Action Codes always use the offline shader.
+
 ## Install
 
 Download `Glyph-v<version>-win64.zip` from [Releases](../../releases), check it against the `.sha256`
@@ -117,7 +127,7 @@ Needs Rust (MSVC, or GNU with MinGW `dlltool` on PATH).
 
 Developer flags: `--screenshot out.png` renders ~120 frames, saves a picture and exits;
 `--page overview|windows|apps|files[:0|1|2]|live|profiles|editor|settings[:tab]` opens a page directly
-(the number picks list / column / grid); `--light` forces light mode; `--style glass|mesh|skeuo|neu|line` picks the editor style; `--scroll-end` scrolls Settings
+(the number picks list / column / grid); `--light` forces light mode; `--style glass|mesh|skeuo|neu|line` picks the editor style; `--engine openai|fal|comfy` picks the editor engine; `--scroll-end` scrolls Settings
 to the bottom; `--minimized` starts minimized.
 
 ## Releases

@@ -31,7 +31,7 @@ const SCOPE: Arg = ("scope", "Which artboards: focused (default), selected or al
 const ARTBOARD: Arg = ("artboard", "Artboard index from editor.list (default: the focused one)", false, Kind::Num(0.0, 11.0));
 const VIEWS: &[&str] = &["overview", "editor", "settings", "windows", "apps", "files", "live", "profiles"];
 const STYLES: &[&str] = &["glass", "mesh", "skeuo", "neu", "line"];
-const TABS: &[&str] = &["preferences", "personalize", "guard", "live", "troubleshoot", "backup", "about"];
+const TABS: &[&str] = &["preferences", "personalize", "guard", "live", "troubleshoot", "backup", "ai", "about"];
 
 pub const ACTIONS: &[Def] = &[
     // navigation

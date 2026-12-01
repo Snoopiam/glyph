@@ -2,6 +2,7 @@
 //! Glyph — a free, open-source icon customizer for Windows.
 
 mod actions;
+mod ai;
 mod app;
 mod brand;
 mod bridge;

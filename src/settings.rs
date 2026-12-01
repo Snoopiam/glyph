@@ -15,7 +15,7 @@ impl App {
         theme::page_title(ui, ph::GEAR_SIX, "Settings", &format!("Make {} work your way.", self.store.personal.name));
         ui.add_space(18.0);
         let labels: Vec<(String, Option<String>)> = SET_TABS.iter().map(|t| (t.to_string(), None)).collect();
-        let codes: Vec<String> = ["preferences", "personalize", "guard", "live", "troubleshoot", "backup", "about"].iter().map(|t| format!("nav.settings tab={t}")).collect();
+        let codes: Vec<String> = ["preferences", "personalize", "guard", "live", "troubleshoot", "backup", "ai", "about"].iter().map(|t| format!("nav.settings tab={t}")).collect();
         theme::tabs(ui, &mut self.set_tab, &labels, &codes);
         if self.set_tab == 3 {
             // Live Folders is its own page now (Targets › Live Folders)
@@ -33,6 +33,7 @@ impl App {
                 3 => self.tab_live(ui),
                 4 => self.tab_troubleshoot(ui),
                 5 => self.tab_backup(ui),
+                6 => self.tab_ai(ui),
                 _ => self.tab_about(ui),
             }
             ui.add_space(30.0);
@@ -109,6 +110,85 @@ impl App {
         self.ai_section(ui, &mut dirty);
         if dirty {
             self.store.save();
+        }
+    }
+
+    /// Settings › AI Engines: API keys (Credential Manager) and the local ComfyUI server.
+    pub fn tab_ai(&mut self, ui: &mut Ui) {
+        let p = p();
+        let engines = [crate::ai::Engine::OpenAI, crate::ai::Engine::Fal];
+        let saved = self.ai_key_saved.get_or_insert_with(|| engines.map(|e| winsys::cred_get(e.key_target().unwrap_or_default()).map(|k| k.chars().rev().take(4).collect::<String>().chars().rev().collect())));
+        let mut saved = saved.clone();
+        let mut changed = false;
+        let mut err = None;
+        section(ui, ph::SPARKLE, "AI Engines");
+        ui.label(txt("The built-in shader works offline with no setup. For true 3D renders, add a key for a cloud engine or point Glyph at your own ComfyUI. Pick the engine in the Icon Editor.", 13.5, p.sub));
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            for (k, (e, hint, url)) in [(engines[0], "sk-…", "platform.openai.com/api-keys"), (engines[1], "fal key id:secret", "fal.ai/dashboard/keys")].into_iter().enumerate() {
+                let desc = match &saved[k] {
+                    Some(last) => format!("Key saved in Windows Credential Manager (••••{last})."),
+                    None => format!("No key yet. Create one at {url}."),
+                };
+                row(ui, e.name(), &desc, |ui| {
+                    if saved[k].is_some() && theme::button(ui, Kind::Ghost, ph::X, "Clear").clicked() {
+                        match winsys::cred_clear(e.key_target().unwrap_or_default()) {
+                            Ok(()) => saved[k] = None,
+                            Err(m) => err = Some(m),
+                        }
+                        changed = true;
+                    }
+                    let input = &mut self.ai_key_input[k];
+                    let can = !input.trim().is_empty();
+                    if ui.add_enabled(can, egui::Button::new(btxt(format!("{}  Save", ph::LOCK_KEY), 13.5, if can { p.on_accent } else { p.faint })).fill(if can { p.accent } else { p.card_hi }).min_size(vec2(84.0, 32.0))).clicked() {
+                        match winsys::cred_set(e.key_target().unwrap_or_default(), input.trim()) {
+                            Ok(()) => {
+                                let t = input.trim();
+                                saved[k] = Some(t[t.len().saturating_sub(4)..].to_string());
+                                input.clear();
+                            }
+                            Err(m) => err = Some(m),
+                        }
+                        changed = true;
+                    }
+                    ui.add(egui::TextEdit::singleline(input).password(true).hint_text(if saved[k].is_some() { "Paste a new key to replace" } else { hint }).desired_width(230.0).margin(Margin::symmetric(8, 6)));
+                });
+            }
+        });
+        section(ui, ph::DESKTOP_TOWER, "Local ComfyUI");
+        card(ui, |ui| {
+            let s = &mut self.store.settings;
+            row(ui, "Server address", "Where ComfyUI is running on this PC or your network.", |ui| {
+                if ui.add(egui::TextEdit::singleline(&mut s.comfy_url).hint_text(crate::ai::COMFY_DEFAULT_URL).desired_width(230.0).margin(Margin::symmetric(8, 6))).lost_focus() {
+                    changed = true;
+                }
+            });
+            let wf = if s.comfy_workflow.is_empty() {
+                "Optional. Without one, Glyph uses a built-in img2img graph with your first checkpoint. Use {{image}}, {{prompt}}, {{denoise}}, {{seed}} in your own (API format).".to_string()
+            } else {
+                format!("Using {}", std::path::Path::new(&s.comfy_workflow).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())
+            };
+            row(ui, "Workflow", &wf, |ui| {
+                if !s.comfy_workflow.is_empty() && theme::button(ui, Kind::Ghost, ph::X, "Remove").clicked() {
+                    s.comfy_workflow.clear();
+                    changed = true;
+                }
+                if theme::button(ui, Kind::Secondary, ph::FILE_CODE, "Choose JSON…").clicked() {
+                    if let Some(f) = rfd::FileDialog::new().add_filter("ComfyUI workflow (API format)", &["json"]).pick_file() {
+                        s.comfy_workflow = f.to_string_lossy().to_string();
+                        changed = true;
+                    }
+                }
+            });
+        });
+        ui.label(txt(format!("{}  Keys never leave this PC except to the engine you pick, and are stored as Windows credentials (Glyph/openai, Glyph/fal), not in Glyph's files.", ph::SHIELD_CHECK), 12.5, p.faint));
+        self.ai_key_saved = Some(saved);
+        if let Some(m) = err {
+            self.toast(format!("Couldn't update the key: {m}"), true);
+        }
+        if changed {
+            self.store.save();
+            self.studio.engine_checked = None;
         }
     }
 

@@ -79,6 +79,11 @@ impl Board {
 
 pub struct Studio {
     pub provider: Arc<dyn IconStylizerProvider>,
+    /// Why the picked AI engine can't run yet (missing key...), re-checked now and then.
+    pub engine_issue: Option<String>,
+    pub engine_checked: Option<std::time::Instant>,
+    /// Failures from worker jobs (an AI engine's error), shown as toasts.
+    pub errors: Vec<String>,
     pub boards: Vec<Board>,
     pub focus: usize,
     pub accent: [u8; 3],
@@ -109,6 +114,9 @@ impl Default for Studio {
     fn default() -> Self {
         Studio {
             provider: Arc::new(LocalShader),
+            engine_issue: None,
+            engine_checked: None,
+            errors: vec![],
             boards: vec![],
             focus: 0,
             accent: [10, 132, 255],
@@ -197,7 +205,9 @@ impl Studio {
         self.ensure_before();
         self.seed = self.seed.wrapping_add(1);
         let req = self.request();
-        let prov = self.provider.clone();
+        // Action Codes run synchronously on the UI thread: always the offline shader (AI engines
+        // run from the Generate button, on worker threads)
+        let prov: Arc<dyn IconStylizerProvider> = Arc::new(LocalShader);
         for &i in idx {
             let b = self.boards.get_mut(i).ok_or("No such artboard")?;
             let img = prov.stylize(b.before.as_ref().ok_or("Nothing to style")?, &req)?;
@@ -246,14 +256,16 @@ impl Studio {
             self.generate_selected();
         }
         let style = self.style;
+        let engine = self.provider.name();
         let mut pending = false;
         for b in &mut self.boards {
             if let Some(rx) = &b.busy {
                 match rx.try_recv() {
                     Ok(res) => {
                         b.busy = None;
-                        if let Ok(img) = res {
-                            b.accept(img, style);
+                        match res {
+                            Ok(img) => b.accept(img, style),
+                            Err(e) => self.errors.push(format!("{} · {engine}: {e}", b.name)),
                         }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => pending = true,
@@ -529,6 +541,13 @@ impl App {
         }
     }
 
+    /// The provider for the engine picked in Settings, or why it can't run yet.
+    pub fn build_engine(&self) -> Result<Arc<dyn IconStylizerProvider>, String> {
+        let s = &self.store.settings;
+        let cfg = crate::ai::Config { comfy_url: s.comfy_url.clone(), comfy_workflow: s.comfy_workflow.clone() };
+        crate::ai::provider(s.ai_engine, &cfg, crate::winsys::cred_get, Arc::new(crate::ai::Net::new()))
+    }
+
     /// Files dropped on the window (Explorer drag-and-drop), from any page: pictures are imported
     /// into Glyph's assets and opened as artboards in the Icon Editor.
     pub fn take_drops(&mut self, ctx: &egui::Context) {
@@ -571,6 +590,13 @@ impl App {
 
     pub fn studio_page(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        for e in std::mem::take(&mut self.studio.errors) {
+            self.toast(e, true);
+        }
+        if self.studio.engine_checked.is_none_or(|t| t.elapsed().as_secs_f32() > 2.0) {
+            self.studio.engine_checked = Some(std::time::Instant::now());
+            self.studio.engine_issue = self.build_engine().err();
+        }
         if self.studio.sync(&ctx) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -975,6 +1001,8 @@ impl App {
     fn studio_inspector(&mut self, ui: &mut Ui) {
         let p = p();
         let mut gen = false;
+        let mut pick_engine = None;
+        let mut open_ai_settings = false;
         let mut apply = false;
         let mut export_png = false;
         panel_frame().show(ui, |ui| {
@@ -982,6 +1010,7 @@ impl App {
             // footer (Apply / Export) stays pinned; everything above it scrolls
             let body_h = (ui.available_height() - 104.0).max(120.0);
             egui::ScrollArea::vertical().id_salt("ie_insp").max_height(body_h).auto_shrink([false, false]).show(ui, |ui| {
+                let engine = self.store.settings.ai_engine;
                 let st = &mut self.studio;
                 let n = st.selected();
                 ui.horizontal(|ui| {
@@ -993,7 +1022,33 @@ impl App {
                     };
                     ui.label(btxt(title, 14.5, p.text));
                 });
-                section_head(ui, ph::SPARKLE, "STYLE GENERATOR", "Cards apply at once · Generate rolls a new variation", None);
+                section_head(ui, ph::SPARKLE, "STYLE GENERATOR", if engine.is_local_shader() { "Cards apply at once · Generate rolls a new variation" } else { "Pick a style card, then Generate" }, None);
+                ui.horizontal(|ui| {
+                    ui.label(txt("Engine", 12.5, p.sub));
+                    let names: Vec<&str> = crate::ai::Engine::ALL.iter().map(|e| e.name()).collect();
+                    let cur = crate::ai::Engine::ALL.iter().position(|e| *e == engine).unwrap_or(0);
+                    if let Some(i) = theme::select(ui, "ie_provider", cur, &names, ui.available_width() - 6.0) {
+                        pick_engine = Some(crate::ai::Engine::ALL[i]);
+                    }
+                });
+                let issue = if engine.is_local_shader() { None } else { st.engine_issue.clone() };
+                if let Some(msg) = &issue {
+                    // not set up yet: say what's missing and jump to the right Settings tab
+                    egui::Frame::new().fill(p.accent_soft).stroke(Stroke::new(1.0_f32, p.accent)).corner_radius(p.r()).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(txt(ph::KEY, 15.0, p.accent));
+                            ui.label(txt(msg, 12.5, p.text)).on_hover_text("Add it once in Settings → AI Engines and every Generate uses it. The built-in shader keeps working meanwhile.");
+                        });
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                        ui.painter().rect_filled(r, p.rs(), if resp.hovered() { theme::lerp(p.accent, Color32::WHITE, 0.12) } else { p.accent });
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}  Open Settings → AI Engines", ph::GEAR_SIX), theme::bf(12.5), Color32::WHITE);
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            open_ai_settings = true;
+                        }
+                    });
+                }
+                ui.add_space(6.0);
                 for (k, s) in Style::ALL.iter().enumerate() {
                     let on = st.style == *s;
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
@@ -1008,7 +1063,8 @@ impl App {
                     let code = format!("editor.stylize style={}", crate::actions::style_code(*s));
                     if theme::code_hint(resp.on_hover_text(s.blurb()).on_hover_cursor(egui::CursorIcon::PointingHand), &code).clicked() {
                         st.style = *s;
-                        gen = n > 0 && !st.busy(); // a card applies straight away
+                        // a card applies straight away with the offline shader; paid AI engines wait for Generate
+                        gen = n > 0 && !st.busy() && engine.is_local_shader();
                     }
                     ui.add_space(4.0);
                 }
@@ -1017,17 +1073,9 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(btxt("Style strength", 13.0, p.text));
                 theme::slider(ui, &mut st.strength, 0.0..=1.0, true);
-                ui.horizontal(|ui| {
-                    ui.label(txt("Engine", 12.5, p.sub));
-                    let name = st.provider.name();
-                    egui::ComboBox::from_id_salt("ie_provider").selected_text(txt(name, 12.5, p.text)).width(ui.available_width() - 6.0).show_ui(ui, |ui| {
-                        // shortcut: only the offline shader ships; an AI image-to-image provider plugs in here via IconStylizerProvider
-                        let _ = ui.selectable_label(true, name);
-                    });
-                });
                 ui.add_space(6.0);
                 let busy = st.busy();
-                let ready = n > 0 && !busy;
+                let ready = n > 0 && !busy && issue.is_none();
                 let label = if busy { "Generating…".to_string() } else if n > 1 { format!("Generate for {n}") } else { "Generate Style".to_string() };
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), if ready { Sense::click() } else { Sense::hover() });
                 let fill = if ready && resp.hovered() { theme::lerp(p.accent, Color32::WHITE, 0.12) } else { p.accent };
@@ -1129,6 +1177,24 @@ impl App {
                 export_png = theme::code_hint(footer_button(ui, false, ph::IMAGE, "Export PNG"), "editor.export format=png path=").clicked();
             });
         });
+        if let Some(e) = pick_engine {
+            self.store.settings.ai_engine = e;
+            self.store.save();
+            self.studio.engine_checked = None;
+        }
+        if open_ai_settings {
+            self.page = Page::Settings;
+            self.set_tab = crate::app::TAB_AI;
+        }
+        if gen {
+            match self.build_engine() {
+                Ok(prov) => self.studio.provider = prov,
+                Err(e) => {
+                    self.studio.engine_issue = Some(e);
+                    gen = false;
+                }
+            }
+        }
         if gen {
             self.studio.generate_selected();
         }

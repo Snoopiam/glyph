@@ -50,6 +50,10 @@ pub struct Settings {
     pub ai_autoapprove: bool,
     /// "Edit with Glyph" in Explorer's right-click menu (mirrors the registry, synced at start).
     pub context_menu: bool,
+    /// Icon Editor engine (AI keys live in Credential Manager, not here).
+    pub ai_engine: crate::ai::Engine,
+    pub comfy_url: String,
+    pub comfy_workflow: String,
 }
 
 impl Default for Settings {
@@ -71,6 +75,9 @@ impl Default for Settings {
             uri_setup: false,
             ai_autoapprove: false,
             context_menu: false,
+            ai_engine: crate::ai::Engine::Local,
+            comfy_url: crate::ai::COMFY_DEFAULT_URL.into(),
+            comfy_workflow: String::new(),
         }
     }
 }

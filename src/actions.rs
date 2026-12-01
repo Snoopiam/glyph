@@ -203,7 +203,7 @@ impl App {
             "nav.live" => self.go(Page::LiveFolders, 0),
             "nav.troubleshoot" => self.go(Page::Settings, 4),
             "nav.settings" => {
-                let names = ["preferences", "personalize", "guard", "live", "troubleshoot", "backup", "about"];
+                let names = ["preferences", "personalize", "guard", "live", "troubleshoot", "backup", "ai", "about"];
                 let tab = c.get("tab").map(|t| names.iter().position(|n| t.eq_ignore_ascii_case(n)).ok_or(format!("Unknown tab `{t}`"))).transpose()?.unwrap_or(0);
                 self.go(Page::Settings, tab)
             }
