@@ -522,10 +522,7 @@ impl App {
                     self.reset_all();
                 }
             }
-            5 => {
-                winsys::restart_as_admin();
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+            5 if winsys::restart_as_admin() => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
             _ => {}
         }
     }

@@ -108,6 +108,7 @@ pub struct App {
     pub pending: BTreeMap<String, String>,
     pub search: String,
     pub notif_open: bool,
+    pub drops_hooked: bool,
     pub new_profile: Option<(Option<usize>, String)>,
     pub guard_issues: Vec<String>,
     pub last_guard: f64,
@@ -120,7 +121,7 @@ pub struct App {
     pub ql: crate::quicklook::QuickLook,
     /// Row range the icon browser drew last frame (keeps the keyboard selection in view).
     pub vis_rows: (usize, usize),
-    shot: Option<PathBuf>,
+    pub shot: Option<PathBuf>,
     frame: u64,
     shot_sent: bool,
     applied_theme: Option<(bool, [u8; 3], u8, f32)>,
@@ -168,6 +169,7 @@ impl App {
             editor: None,
             confirm: None,
             toast: None,
+            drops_hooked: false,
             pending: BTreeMap::new(),
             search: String::new(),
             notif_open: false,
@@ -1067,7 +1069,10 @@ impl App {
                 }
             });
             if let Some(e) = err {
-                ui.label(txt(e, 13.0, p.danger));
+                ui.label(txt(&e, 13.0, p.danger));
+                if winsys::needs_admin(&e) {
+                    admin_button(ui);
+                }
             }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
@@ -1206,12 +1211,17 @@ impl App {
                     ui.set_max_width(380.0);
                     ui.horizontal(|ui| {
                         ui.label(txt(if err { ph::WARNING_CIRCLE } else { ph::CHECK_CIRCLE }, 18.0, if err { p.danger } else { p.ok }));
-                        ui.label(txt(msg, 14.0, p.text));
+                        ui.label(txt(&msg, 14.0, p.text));
                     });
+                    if err && winsys::needs_admin(&msg) {
+                        ui.add_space(8.0);
+                        admin_button(ui);
+                    }
                 });
             });
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            if life > if err { 7.0 } else { 3.5 } {
+            // admin prompts stay until acted on or replaced
+            if life > if err { if winsys::needs_admin(&msg) { 20.0 } else { 7.0 } } else { 3.5 } {
                 self.toast = None;
             }
         }
@@ -1311,6 +1321,13 @@ pub fn logo(ui: &mut Ui, size: f32) {
     }
 }
 
+/// Inline "Restart as Administrator" (UAC). Closes this window only if the elevated copy started.
+pub fn admin_button(ui: &mut Ui) {
+    if theme::button(ui, Kind::Primary, ph::SHIELD_CHECK, "Restart as Administrator").clicked() && winsys::restart_as_admin() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
 impl eframe::App for App {
     fn persist_egui_memory(&self) -> bool {
         self.shot.is_none()
@@ -1325,6 +1342,7 @@ impl eframe::App for App {
         self.icons.pump(ctx);
         self.screenshot(ctx);
         self.background_jobs(ctx);
+        self.take_drops(ctx);
         let r = ctx.screen_rect();
         if r.width() < 200.0 || r.height() < 200.0 {
             // minimized: nothing to draw (layout would get negative widths), but keep serving requests

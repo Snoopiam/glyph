@@ -192,7 +192,14 @@ pub fn finish(img: &RgbaImage, p: &Prep) -> RgbaImage {
 pub fn remove_background(img: &mut RgbaImage) {
     let (w, h) = (img.width() as i64, img.height() as i64);
     let mut seen = vec![false; (w * h) as usize];
-    for (cx, cy) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+    let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)];
+    if corners.iter().all(|&(x, y)| img.get_pixel(x as u32, y as u32).0[3] < 128) {
+        // already cut out: the "background" is a solid card (rounded tile) inside the frame
+        if let Some(card) = card_mask(img) {
+            seen = card;
+        }
+    }
+    for (cx, cy) in corners {
         let refc = img.get_pixel(cx as u32, cy as u32).0;
         if refc[3] < 128 {
             continue;
@@ -229,6 +236,110 @@ pub fn remove_background(img: &mut RgbaImage) {
             }
         }
     }
+}
+
+/// For icons on a uniform card (e.g. a rounded tile with a coloured rim, transparent outside):
+/// the card fill plus its rim, so only the glyph on it survives. None when the area just inside
+/// the frame isn't one dominant colour (gradients, photos, plain shapes) or the card is all there is.
+fn card_mask(img: &RgbaImage) -> Option<Vec<bool>> {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let px = |x: i64, y: i64| img.get_pixel(x as u32, y as u32).0;
+    let diff = |a: [u8; 4], b: [u8; 4]| -> i32 { (0..3).map(|i| (a[i] as i32 - b[i] as i32).abs()).sum() };
+    let n = w.min(h);
+    let reach = (n as f32 * 0.16) as i64; // how deep a rim may be
+    // walk inward from each edge: past the antialiased outline, and past one colour change (a rim)
+    let mut samples: Vec<((i64, i64), [u8; 4])> = Vec::new();
+    let mut rim = 2;
+    for t in [0.3, 0.5, 0.7] {
+        let (ty, tx) = ((h as f32 * t) as i64, (w as f32 * t) as i64);
+        for (x0, y0, dx, dy) in [(0, ty, 1, 0), (w - 1, ty, -1, 0), (tx, 0, 0, 1), (tx, h - 1, 0, -1)] {
+            let at = |k: i64| (x0 + dx * k, y0 + dy * k);
+            let Some(e) = (0..n / 2).find(|&k| px(at(k).0, at(k).1)[3] >= 200) else { continue };
+            let k0 = e + 1;
+            let first = px(at(k0).0, at(k0).1);
+            let mut k = k0;
+            while k < e + reach && diff(px(at(k).0, at(k).1), first) <= 48 {
+                k += 1;
+            }
+            let pick = if k < e + reach { (k + 2).min(n / 2) } else { k0 };
+            rim = rim.max(pick - e + 1);
+            let (sx, sy) = at(pick);
+            samples.push(((sx, sy), px(sx, sy)));
+        }
+    }
+    if samples.len() < 8 {
+        return None;
+    }
+    let mut med = [0u8; 4];
+    for (c, m) in med.iter_mut().enumerate().take(3) {
+        let mut v: Vec<u8> = samples.iter().map(|s| s.1[c]).collect();
+        v.sort_unstable();
+        *m = v[v.len() / 2];
+    }
+    if samples.iter().filter(|s| diff(s.1, med) <= 48).count() * 4 < samples.len() * 3 {
+        return None; // no single dominant fill just inside the frame
+    }
+    // the card colour everywhere, not just connected to the edge: grid lines or the glyph can split
+    // the card into cells, and letter counters (the hole in an "A") show the card too
+    let card_px = |c: [u8; 4]| c[3] >= 128 && diff(c, med) <= 60;
+    let mut card: Vec<bool> = img.pixels().map(|p| card_px(p.0)).collect();
+    let opaque = img.pixels().filter(|p| p.0[3] >= 128).count();
+    let area = card.iter().filter(|&&c| c).count();
+    if area * 4 < opaque || area * 100 > opaque * 97 {
+        return None; // not really a card, or nothing but the card (would erase the icon)
+    }
+    // the rim / outline between the outside and the card: reachable from the transparent outside
+    // through non-card pixels within `rim` opaque steps
+    let mut depth = vec![i64::MAX; (w * h) as usize];
+    let mut q = std::collections::VecDeque::new();
+    for y in 0..h {
+        for x in 0..w {
+            if (x == 0 || y == 0 || x == w - 1 || y == h - 1) && px(x, y)[3] < 128 {
+                depth[(y * w + x) as usize] = 0;
+                q.push_back((x, y));
+            }
+        }
+    }
+    while let Some((x, y)) = q.pop_front() {
+        let d = depth[(y * w + x) as usize];
+        for (nx, ny) in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] {
+            if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                continue;
+            }
+            let i = (ny * w + nx) as usize;
+            if card[i] {
+                continue;
+            }
+            let nd = d + i64::from(px(nx, ny)[3] >= 128);
+            if nd <= rim && nd < depth[i] {
+                depth[i] = nd;
+                q.push_back((nx, ny));
+            }
+        }
+    }
+    for (i, d) in depth.iter().enumerate() {
+        if *d != i64::MAX {
+            card[i] = true;
+        }
+    }
+    // thin decorations printed on the card (grid lines, hairlines) go too: a morphological opening
+    // of what's left keeps glyph strokes wider than 2r+1 px and drops anything thinner
+    let r = (n / 128).max(1);
+    let keep: Vec<bool> = (0..(w * h) as usize).map(|i| !card[i] && img.as_raw()[i * 4 + 3] >= 128).collect();
+    let all_in = |m: &[bool], x: i64, y: i64, want: bool| {
+        (-r..=r).all(|dy| (-r..=r).all(|dx| {
+            let (nx, ny) = (x + dx, y + dy);
+            let v = nx >= 0 && ny >= 0 && nx < w && ny < h && m[(ny * w + nx) as usize];
+            v == want
+        }))
+    };
+    let core: Vec<bool> = (0..w * h).map(|i| keep[i as usize] && all_in(&keep, i % w, i / w, true)).collect();
+    for i in 0..w * h {
+        if keep[i as usize] && all_in(&core, i % w, i / w, false) {
+            card[i as usize] = true;
+        }
+    }
+    Some(card)
 }
 
 /// Coverage of a rounded-rect or squircle (superellipse) inside box `b`, all in unit coords.
@@ -786,6 +897,64 @@ mod tests {
         im
     }
 
+    /// A 128px app tile: transparent outside a rounded card of `fill` with an optional `rim`,
+    /// and an "Ai"-like glyph (two bars) in `ink` in the middle.
+    fn card_icon(fill: [u8; 3], rim: Option<[u8; 3]>, ink: [u8; 3]) -> RgbaImage {
+        let mut im = RgbaImage::new(128, 128);
+        for (x, y, p) in im.enumerate_pixels_mut() {
+            let (u, v) = ((x as f32 - 63.5) / 56.0, (y as f32 - 63.5) / 56.0);
+            let d = (u.abs().powi(5) + v.abs().powi(5)).powf(0.2);
+            if d <= 1.0 {
+                let c = match rim { Some(r) if d > 0.88 => r, _ => fill };
+                *p = image::Rgba([c[0], c[1], c[2], 255]);
+            }
+        }
+        for y in 44..84 {
+            for x in (40..54).chain(66..90) {
+                im.put_pixel(x, y, image::Rgba([ink[0], ink[1], ink[2], 255]));
+            }
+        }
+        im
+    }
+
+    #[test]
+    fn background_removal_lifts_glyph_off_solid_card() {
+        // white card, no rim (corners already transparent: the old corner fill did nothing)
+        let mut im = card_icon([250, 250, 250], None, [20, 90, 230]);
+        remove_background(&mut im);
+        assert_eq!(im.get_pixel(64, 20).0[3], 0, "white card fill removed");
+        assert_eq!(im.get_pixel(20, 64).0[3], 0, "card edge removed");
+        assert_eq!(im.get_pixel(46, 64).0[3], 255, "glyph kept");
+        assert_eq!(im.get_pixel(80, 64).0[3], 255, "glyph kept");
+        // Illustrator-style: dark card with an orange rim and orange letters of the same colour
+        let mut im = card_icon([51, 0, 0], Some([255, 154, 0]), [255, 154, 0]);
+        remove_background(&mut im);
+        assert_eq!(im.get_pixel(64, 22).0[3], 0, "card fill removed");
+        assert_eq!(im.get_pixel(64, 10).0[3], 0, "rim removed");
+        assert_eq!(im.get_pixel(122, 64).0[3], 0, "rim removed on the other side");
+        assert_eq!(im.get_pixel(46, 64).0[3], 255, "glyph in the rim colour kept");
+        assert_eq!(im.get_pixel(80, 70).0[3], 255, "glyph in the rim colour kept");
+    }
+
+    #[test]
+    fn background_removal_leaves_non_card_cutouts_alone() {
+        // already-transparent icon whose body is a gradient, not a flat card: nothing to remove
+        let mut im = RgbaImage::new(128, 128);
+        for (x, y, p) in im.enumerate_pixels_mut() {
+            let (u, v) = (x as f32 - 63.5, y as f32 - 63.5);
+            if u * u + v * v < 56.0 * 56.0 {
+                *p = image::Rgba([(x * 2) as u8, (y * 2) as u8, 200, 255]);
+            }
+        }
+        let before = im.pixels().filter(|p| p.0[3] > 0).count();
+        remove_background(&mut im);
+        assert_eq!(im.pixels().filter(|p| p.0[3] > 0).count(), before);
+        // a flat disc with nothing on it stays too (removing it would erase the icon)
+        let mut im = card_icon([10, 132, 255], None, [10, 132, 255]);
+        remove_background(&mut im);
+        assert_eq!(im.get_pixel(64, 64).0[3], 255);
+    }
+
     #[test]
     fn background_removal_clears_corners_keeps_subject() {
         let mut im = sample();
@@ -927,3 +1096,4 @@ mod tests {
         assert_eq!(finish(&img, &Prep::default()), img, "no shadow leaves the picture alone");
     }
 }
+

@@ -398,6 +398,15 @@ pub fn list_assets(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Copy a picture into the assets folder, never overwriting an existing file.
+/// Picture files Glyph can open, split from everything else (count of skipped files).
+pub fn droppable(files: &[PathBuf]) -> (Vec<PathBuf>, usize) {
+    const EXTS: [&str; 8] = ["png", "ico", "svg", "jpg", "jpeg", "webp", "bmp", "gif"];
+    let (ok, bad): (Vec<PathBuf>, Vec<PathBuf>) = files.iter().cloned().partition(|f| {
+        f.is_file() && f.extension().is_some_and(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
+    });
+    (ok, bad.len())
+}
+
 pub fn import_asset(src: &Path, dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let stem = src.file_stem().unwrap_or_default().to_string_lossy().to_string();
@@ -515,6 +524,27 @@ impl App {
         }
     }
 
+    /// Files dropped on the window (Explorer drag-and-drop), from any page: pictures are imported
+    /// into Glyph's assets and opened as artboards in the Icon Editor.
+    pub fn take_drops(&mut self, ctx: &egui::Context) {
+        if !self.drops_hooked && self.shot.is_none() {
+            self.drops_hooked = crate::winsys::hook_drops(ctx);
+        }
+        let mut files = crate::winsys::take_drops();
+        files.extend(ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>()));
+        if files.is_empty() {
+            return;
+        }
+        let (ok, skipped) = droppable(&files);
+        if !ok.is_empty() {
+            self.page = Page::IconEditor;
+            self.studio_import(&ok);
+        }
+        if skipped > 0 {
+            self.toast(format!("Skipped {skipped} file(s): drop PNG, ICO, SVG, JPG, WebP, BMP or GIF pictures."), true);
+        }
+    }
+
     /// Copy pictures into Glyph's assets and open each as an artboard.
     fn studio_import(&mut self, files: &[PathBuf]) {
         for fp in files {
@@ -536,10 +566,6 @@ impl App {
 
     pub fn studio_page(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if !dropped.is_empty() {
-            self.studio_import(&dropped);
-        }
         if self.studio.sync(&ctx) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -1362,5 +1388,30 @@ mod tests {
         assert_eq!(list_assets(&dir).len(), 2, "a fresh listing (next session) still sees both");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn dropped_files_import_pictures_and_open_artboards() {
+        let base = std::env::temp_dir().join(format!("glyph-drop-test-{}", std::process::id()));
+        let (src, dir) = (base.join("explorer"), base.join("assets"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(src.join("folder.png")).unwrap(); // a folder, not a picture
+        img(1).save(src.join("a.png")).unwrap();
+        std::fs::write(src.join("Logo.SVG"), crate::brand::LOGO_SVG).unwrap();
+        std::fs::write(src.join("notes.txt"), "hi").unwrap();
+        let dropped = ["a.png", "Logo.SVG", "notes.txt", "missing.png", "folder.png"].map(|f| src.join(f));
+        let (ok, skipped) = droppable(&dropped);
+        assert_eq!(ok, vec![src.join("a.png"), src.join("Logo.SVG")]);
+        assert_eq!(skipped, 3);
+        let mut s = Studio::default();
+        for f in &ok {
+            let dst = import_asset(f, &dir).unwrap();
+            assert!(dst.starts_with(&dir) && dst.exists(), "copied into the assets folder");
+            let pic = iconedit::load_picture(&dst.to_string_lossy()).unwrap();
+            s.set_source(pic, dst.file_stem().unwrap().to_string_lossy().into(), None);
+        }
+        assert_eq!(s.boards.len(), 2, "each dropped picture opens as an artboard");
+        assert_eq!(list_assets(&dir).len(), 2, "listed under Imported");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

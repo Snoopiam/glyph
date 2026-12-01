@@ -234,7 +234,7 @@ fn root(hklm: bool) -> RegKey {
 fn err(e: impl std::fmt::Display) -> String {
     let s = e.to_string();
     if s.contains("denied") || s.contains("(os error 5)") {
-        "Windows needs administrator rights for this one. Use Troubleshoot → Restart as administrator.".into()
+        "Windows needs administrator rights for this one. Restart Glyph as administrator to continue.".into()
     } else {
         s
     }
@@ -620,11 +620,83 @@ pub fn register_uri(on: bool) {
     }
 }
 
-pub fn restart_as_admin() {
+/// Relaunch Glyph elevated (UAC prompt). True if the new process started; false if the user
+/// declined the prompt, so the caller keeps this window open.
+pub fn restart_as_admin() -> bool {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let exe = std::env::current_exe().unwrap_or_default();
-    let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &format!("Start-Process -FilePath '{}' -Verb RunAs", exe.display())])
-        .spawn();
+    let r = unsafe { ShellExecuteW(HWND::default(), &HSTRING::from("runas"), &HSTRING::from(exe.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    r.0 as isize > 32
+}
+
+/// Is this a "needs administrator rights" error (shown with an inline Restart button)?
+pub fn needs_admin(msg: &str) -> bool {
+    msg.contains("administrator rights")
+}
+
+static DROPS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+static WAKE: std::sync::OnceLock<eframe::egui::Context> = std::sync::OnceLock::new();
+
+/// Files dropped from Explorer since the last call.
+pub fn take_drops() -> Vec<PathBuf> {
+    std::mem::take(&mut *DROPS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Accept Explorer file drops on this thread's main window through the shell's WM_DROPFILES path.
+/// winit's OLE drop target never delivered Explorer drops here, and OLE drops are blocked
+/// entirely when Glyph runs elevated; WM_DROPFILES with a message filter works in both cases.
+/// Returns true once hooked (call each frame until it does).
+pub fn hook_drops(ctx: &eframe::egui::Context) -> bool {
+    use windows::Win32::Foundation::{BOOL, LPARAM};
+    use windows::Win32::System::Ole::RevokeDragDrop;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Shell::{DragAcceptFiles, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ChangeWindowMessageFilterEx, EnumThreadWindows, GetWindow, IsWindowVisible, GW_OWNER, MSGFLT_ALLOW, WM_COPYDATA, WM_DROPFILES,
+    };
+    unsafe extern "system" fn find(h: HWND, out: LPARAM) -> BOOL {
+        if IsWindowVisible(h).as_bool() && GetWindow(h, GW_OWNER).is_err() {
+            *(out.0 as *mut HWND) = h;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let mut hwnd = HWND::default();
+        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(find), LPARAM(&mut hwnd as *mut HWND as isize));
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let _ = RevokeDragDrop(hwnd);
+        DragAcceptFiles(hwnd, true);
+        for m in [WM_DROPFILES, WM_COPYDATA, 0x0049 /* WM_COPYGLOBALDATA */] {
+            let _ = ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None);
+        }
+        let _ = WAKE.set(ctx.clone());
+        SetWindowSubclass(hwnd, Some(drop_proc), 0x6C79, 0).as_bool()
+    }
+}
+
+unsafe extern "system" fn drop_proc(h: HWND, msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM, _: usize, _: usize) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Shell::{DefSubclassProc, DragFinish, DragQueryFileW, HDROP};
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES {
+        let hd = HDROP(wp.0 as *mut _);
+        let n = DragQueryFileW(hd, u32::MAX, None);
+        let mut got = Vec::new();
+        for i in 0..n {
+            let mut buf = vec![0u16; DragQueryFileW(hd, i, None) as usize + 1];
+            let len = DragQueryFileW(hd, i, Some(&mut buf)) as usize;
+            got.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+        }
+        DragFinish(hd);
+        DROPS.lock().unwrap_or_else(|e| e.into_inner()).extend(got);
+        if let Some(c) = WAKE.get() {
+            c.request_repaint();
+        }
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    DefSubclassProc(h, msg, wp, lp)
 }
 
 pub fn is_admin() -> bool {
