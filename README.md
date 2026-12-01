@@ -1,0 +1,126 @@
+<p align="center"><img src="assets/glyph-logo.svg" width="128" alt="Glyph logo: a faceted sapphire G"></p>
+
+<h1 align="center">Glyph — Icon Studio & Customizer for Windows</h1>
+
+<p align="center">Restyle every icon on your PC: file types, This PC and Recycle Bin, special folders, apps, whole folder trees.<br>
+Free and open source (MIT). Native Rust, no account, nothing leaves your PC.</p>
+
+<p align="center"><img src="docs/screenshots/apps.png" width="860" alt="Glyph browsing Apps with the QuickLook inspector open on Google Chrome"></p>
+
+## Highlights
+
+- **Finder + QuickLook workspace.** Browse Windows, Apps, File Types, Live Folders and Profiles in a
+  three-pane layout: grouped sidebar, a list / column / grid browser with keyboard navigation, and a
+  persistent QuickLook inspector with a large preview over a generated wallpaper, the real
+  256 / 64 / 32 / 16 px bitmaps, and preview-only quick styles before you press **Apply Icon**.
+- **Figma-style Icon Editor.** Drop PNG, SVG or ICO files or pick system icons from the Assets tree; each
+  becomes a 256 px artboard on a pan/zoom dot-grid canvas with live 64 / 16 px previews. Select several
+  and restyle them together: Glassmorphism, Gradient & Mesh, Skeuomorphism, Neumorphism, Line / Glyph,
+  plus padding, squircle mask, background removal, drop shadow and accent tint. Export one `.ico` per
+  artboard in one go.
+- **Live Folders.** Design one folder icon and paint every folder in the places you choose.
+- **Profiles, Icon Guard, Troubleshoot.** Save whole looks, notice when Windows undoes your icons,
+  refresh the icon cache, repair shortcuts.
+- **Safe by design.** Changes are per-user (HKCU, your folders, your shortcuts) and every change keeps a
+  backup, so **Restore** puts back the exact original. Data lives in `%APPDATA%\Glyph`.
+- **Built for AI assistants.** Every view and action has an Action Code, a `glyph://` link and an MCP
+  tool, so Claude Desktop or Cursor can browse, batch-restyle, preview and (with your OK) apply.
+
+<p align="center"><img src="docs/screenshots/editor.png" width="860" alt="The Icon Editor canvas with three artboards, two restyled together"></p>
+
+## Install
+
+Download `Glyph-v<version>-win64.zip` from [Releases](../../releases), check it against the `.sha256`
+file, unzip anywhere and run `glyph.exe`. Windows 10 or 11, x64.
+
+## Connect Claude Desktop or Cursor (MCP)
+
+`glyph-mcp.exe` is a small console program (no window) that speaks MCP over stdio and forwards tool calls
+to the running Glyph app over a local, token-protected bridge (127.0.0.1 only). It starts `glyph.exe`
+from its own folder if Glyph isn't open.
+
+**Claude Desktop:** Settings → Developer → Edit Config, add, restart Claude:
+
+```json
+{
+  "mcpServers": {
+    "glyph": { "command": "C:\\Tools\\Glyph\\glyph-mcp.exe", "args": [] }
+  }
+}
+```
+
+**Cursor:** the same block in `.cursor/mcp.json` (or Settings → MCP → Add).
+
+Glyph → Settings → Preferences → *Connect Claude or Cursor* copies this with the right path filled in.
+Turn on **Developer / AI Action Codes** there to see each button's code and `glyph://` link on hover
+(right-click copies the code, Shift+right-click the link).
+
+Anything that changes Windows asks for your **Allow** inside Glyph first, and every such tool takes
+`preview_only=true` to show exactly what would change. An agent skill with the full workflow lives in
+[`.github/skills/glyph-studio/SKILL.md`](.github/skills/glyph-studio/SKILL.md).
+
+## Action Codes
+
+One code, four ways to run it: the **Ctrl+K** bar, a **link**, a **script**, or an **MCP tool**
+(name = code with `.` → `_`).
+
+```text
+editor.stylize style=glass scope=selected            Ctrl+K
+glyph://editor.stylize?style=glass&scope=selected    link (registered for your user on first launch)
+glyph.exe --run "editor.stylize style=glass"         script, prints JSON
+editor_stylize {"style":"glass","scope":"selected"}  MCP
+```
+
+| Code | Arguments (★ required) | Changes Windows |
+|---|---|:-:|
+| `nav.open` | ★`view` overview/editor/settings/windows/apps/files/live/profiles · `item` target id · `tab` | |
+| `state.summary` | — | |
+| `targets.list` | `kind` files/windows/apps/all · `query` · `custom` · `limit` | |
+| `icons.custom`, `styles.list`, `profiles.list`, `actions.list` | — | |
+| `icon.apply` | ★`id` · ★`icon` (.ico/.png/.jpg, or .exe/.dll`,index`) | ✓ |
+| `icon.restore` | ★`id` | ✓ |
+| `icon.reset_all` | — | ✓ |
+| `editor.load` | `id` and/or `path` (several separated by `\|`) | |
+| `editor.list` | — | |
+| `editor.select` | ★`artboards` all/none/`0,2` · `focus` | |
+| `editor.adjust` | `scale` `radius` `squircle` `remove_bg` `shadow` `tint` `accent` · `scope` | |
+| `editor.stylize` | ★`style` glass/mesh/skeuo/neu/line · `strength` · `prompt` · `scope` | |
+| `editor.preview` | `size` 16–512 · `artboard` | |
+| `editor.export` | ★`format` ico/png · ★`path` (folder when `scope` is selected/all) · `scope` | ✓ |
+| `editor.apply` | ★`id` · `artboard` | ✓ |
+| `folder.live_set` | `enabled` · `preset` 0–9 | ✓ |
+| `profile.apply` | ★`name` | ✓ |
+| `profile.save` | ★`name` | |
+| `settings.theme` | ★`value` light/dark/system | |
+| `cache.refresh` | — | |
+| `shortcuts.repair` | — | ✓ |
+
+`scope` is `focused` (default), `selected` or `all`. Shortcuts `nav.windows`, `nav.apps`, `nav.files`,
+`nav.editor`, `nav.live`, `nav.profiles`, `nav.settings` also exist, and older names keep working
+(`editor.open`, `editor.style`, `icon.reset`, `live.on` / `live.off` / `live.color`).
+`actions.list` returns all of it with JSON schemas.
+
+## Build from source
+
+```powershell
+cargo build --release          # target\release\glyph.exe and glyph-mcp.exe
+cargo test
+python scripts\mcp_e2e.py target\release   # live MCP check against a running Glyph (changes nothing)
+```
+
+Needs Rust (MSVC, or GNU with MinGW `dlltool` on PATH).
+
+Developer flags: `--screenshot out.png` renders ~120 frames, saves a picture and exits;
+`--page overview|windows|apps|files[:0|1|2]|live|profiles|editor|settings[:tab]` opens a page directly
+(the number picks list / column / grid); `--light` forces light mode; `--scroll-end` scrolls Settings
+to the bottom; `--minimized` starts minimized.
+
+## Releases
+
+Pushing a tag like `v1.0.0` runs [`.github/workflows/release.yml`](.github/workflows/release.yml): it
+builds both programs for Windows x64, zips them with this README and the LICENSE into
+`Glyph-v1.0.0-win64.zip`, writes a `.sha256` checksum and publishes a GitHub release.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

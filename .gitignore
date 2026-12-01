@@ -1,0 +1,7 @@
+/target
+/dist
+# check pictures from --screenshot runs (curated ones live in docs/screenshots)
+/shots
+/checks
+*.pdb
+.claude/settings.local.json

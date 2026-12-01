@@ -1,0 +1,40 @@
+<svg width="256" height="256" viewBox="0 0 256 256" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="sapphireTop" x1="80" y1="56" x2="176" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#0A84FF"/>
+    </linearGradient>
+    <linearGradient id="sapphireLeft" x1="56" y1="88" x2="108" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="sapphireBottom" x1="90" y1="164" x2="188" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0A84FF"/>
+    </linearGradient>
+    <linearGradient id="sapphireCrossbar" x1="128" y1="124" x2="196" y2="156" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BAE6FD"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Faceted Geometric "G" -->
+  <g stroke="#93C5FD" stroke-width="1.5" stroke-linejoin="round">
+    <!-- Top Crown Facets -->
+    <polygon points="104,56 156,56 184,84 128,84" fill="url(#sapphireTop)"/>
+    <polygon points="104,56 128,84 94,104 72,88" fill="#60A5FA"/>
+    <polygon points="128,84 184,84 166,104 128,84" fill="#0284C7"/>
+
+    <!-- Left Spine Facets -->
+    <polygon points="72,88 94,104 94,152 64,132" fill="url(#sapphireLeft)"/>
+    <polygon points="64,132 94,152 104,196 78,176" fill="#1E40AF"/>
+
+    <!-- Bottom Base Facets -->
+    <polygon points="94,152 128,172 104,196" fill="#3B82F6"/>
+    <polygon points="128,172 162,152 154,196 104,196" fill="url(#sapphireBottom)"/>
+
+    <!-- Right Lower & Crossbar Facets -->
+    <polygon points="162,152 192,126 182,176 154,196" fill="#1D4ED8"/>
+    <polygon points="128,126 192,126 162,152 128,146" fill="url(#sapphireCrossbar)"/>
+  </g>
+</svg>

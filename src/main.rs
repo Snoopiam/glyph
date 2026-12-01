@@ -1,0 +1,89 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Glyph — a free, open-source icon customizer for Windows.
+
+mod actions;
+mod app;
+mod brand;
+mod bridge;
+mod catalog;
+mod folderart;
+mod iconedit;
+mod mcp;
+mod pages;
+mod quicklook;
+mod registry;
+mod settings;
+mod state;
+mod studio;
+mod theme;
+mod winsys;
+
+use eframe::egui;
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let shot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
+    let minimized = args.iter().any(|a| a == "--minimized");
+    let arg = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+
+    if args.iter().any(|a| a == "--mcp") {
+        std::process::exit(bridge::mcp_main());
+    }
+    if let Some(text) = arg("--run") {
+        // automation scripts: send one Action Code to the running app and print the JSON answer
+        attach_console();
+        let res = actions::Cmd::parse(&text).and_then(|c| bridge::call(&c)?);
+        match res {
+            Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        std::process::exit(0);
+    }
+    // glyph:// links: hand to the running app, or start it with the link queued
+    let link = arg("--uri").map(|u| actions::Cmd::parse(&u));
+    let startup = match link {
+        Some(Ok(cmd)) => match bridge::call(&cmd) {
+            Ok(_) => std::process::exit(0),
+            Err(_) => Some(cmd),
+        },
+        _ => None,
+    };
+
+    let icon = brand::app_icon(64);
+    let mut vp = egui::ViewportBuilder::default()
+        .with_title(brand::TITLE)
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([980.0, 640.0])
+        .with_decorations(false)
+        .with_icon(egui::IconData { rgba: icon.into_raw(), width: 64, height: 64 });
+    if shot.is_some() {
+        // Never steal focus during automated checks; draw behind other windows.
+        vp = vp.with_active(false);
+        #[cfg(windows)]
+        {
+            vp = vp.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+        }
+    }
+    let options = eframe::NativeOptions { viewport: vp, persist_window: shot.is_none(), ..Default::default() };
+    eframe::run_native(
+        "Glyph",
+        options,
+        Box::new(move |cc| {
+            if minimized && shot.is_none() {
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            Ok(Box::new(app::App::new(cc, shot, startup)))
+        }),
+    )
+}
+
+#[cfg(windows)]
+fn attach_console() {
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}

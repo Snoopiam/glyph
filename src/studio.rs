@@ -1,0 +1,1308 @@
+//! Icon Editor: a Figma-style studio. Assets tree (left), a pan/zoom dot-grid canvas of 256px
+//! artboards with live 64/16 previews (centre), and the style + adjustment inspector (right).
+//! Styles and adjustments apply to every selected artboard; export / apply act on the focused one
+//! (Export .ICO writes one file per selected artboard).
+use crate::app::{App, Page};
+use crate::iconedit::{self, IconStylizerProvider, LocalShader, Prep, Style, StyleRequest};
+use crate::pages::{elide, UV};
+use crate::state;
+use crate::theme::{self, btxt, f, p, toggle, txt, Kind};
+use crate::winsys::{self, Src};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, Id, Key, Layout, Margin, Mesh, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, UiBuilder, Vec2};
+use egui_phosphor::regular as ph;
+use image::{imageops, RgbaImage};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+
+pub const MAX_BOARDS: usize = 12;
+const BOARD: f32 = 256.0;
+const GAP: f32 = 76.0;
+
+/// What can be dragged from the Assets tree onto the canvas.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssetRef {
+    Item(String),
+    File(PathBuf),
+    Live,
+}
+
+/// One artboard: a source picture, its own adjustments, styled result and variations.
+pub struct Board {
+    pub id: u64,
+    pub src: RgbaImage,
+    pub name: String,
+    pub target: Option<String>,
+    pub prep: Prep,
+    pub before: Option<RgbaImage>,
+    pub after: Option<RgbaImage>,
+    /// before/after with the finishing touches (shadow): what gets shown, exported and applied
+    pub out: Option<RgbaImage>,
+    pub history: Vec<(RgbaImage, Style)>,
+    pub sel: bool,
+    pub gen_prep: Option<Prep>,
+    busy: Option<Receiver<Result<RgbaImage, String>>>,
+    last_prep: Option<Prep>,
+    stale: bool,
+    tex: Vec<TextureHandle>, // before, out, 64, 16
+    hist_tex: Vec<TextureHandle>,
+    version: usize,
+}
+
+impl Board {
+    fn new(id: u64, src: RgbaImage, name: String, target: Option<String>) -> Board {
+        Board { id, src, name, target, prep: Prep::default(), before: None, after: None, out: None, history: vec![], sel: true, gen_prep: None, busy: None, last_prep: None, stale: true, tex: vec![], hist_tex: vec![], version: 0 }
+    }
+
+    /// Re-run pre-processing / finishing when something changed. No textures (works headless).
+    fn refresh(&mut self) {
+        if self.last_prep.as_ref() != Some(&self.prep) {
+            self.last_prep = Some(self.prep.clone());
+            self.before = Some(iconedit::preprocess(&self.src, &self.prep));
+            self.version += 1;
+            self.stale = true;
+        }
+        if self.stale {
+            self.out = self.after.as_ref().or(self.before.as_ref()).map(|i| iconedit::finish(i, &self.prep));
+        }
+    }
+
+    fn accept(&mut self, img: RgbaImage, style: Style) {
+        self.history.insert(0, (img.clone(), style));
+        self.history.truncate(8);
+        self.hist_tex.clear();
+        self.after = Some(img);
+        self.stale = true;
+    }
+}
+
+pub struct Studio {
+    pub provider: Arc<dyn IconStylizerProvider>,
+    pub boards: Vec<Board>,
+    pub focus: usize,
+    pub accent: [u8; 3],
+    pub style: Style,
+    pub strength: f32,
+    pub prompt: String,
+    pub seed: u32,
+    pub backdrop: usize,
+    pub auto_generate: bool,
+    pub show_before: bool,
+    pub tool: usize, // 0 select, 1 scale/padding
+    pub pan: Vec2,
+    pub zoom: f32,
+    pub tree_query: String,
+    pub apply_open: bool,
+    pub apply_query: String,
+    pub apply_sel: Option<String>,
+    fitted: Option<(usize, Vec2)>,
+    scaling: bool,
+    next_id: u64,
+    assets: Option<Vec<PathBuf>>,
+    asset_tex: HashMap<PathBuf, Option<TextureHandle>>,
+    previews_key: Option<(u64, usize, [u8; 3])>,
+    previews: Vec<TextureHandle>,
+}
+
+impl Default for Studio {
+    fn default() -> Self {
+        Studio {
+            provider: Arc::new(LocalShader),
+            boards: vec![],
+            focus: 0,
+            accent: [10, 132, 255],
+            style: Style::Glass,
+            strength: 0.75,
+            prompt: String::new(),
+            seed: 1,
+            backdrop: 0,
+            auto_generate: false,
+            show_before: false,
+            tool: 0,
+            pan: Vec2::ZERO,
+            zoom: 1.0,
+            tree_query: String::new(),
+            apply_open: false,
+            apply_query: String::new(),
+            apply_sel: None,
+            fitted: None,
+            scaling: false,
+            next_id: 1,
+            assets: None,
+            asset_tex: HashMap::new(),
+            previews_key: None,
+            previews: vec![],
+        }
+    }
+}
+
+impl Studio {
+    pub fn cur(&self) -> Option<&Board> {
+        self.boards.get(self.focus)
+    }
+    pub fn cur_mut(&mut self) -> Option<&mut Board> {
+        self.boards.get_mut(self.focus)
+    }
+    pub fn name(&self) -> String {
+        self.cur().map(|b| b.name.clone()).unwrap_or_default()
+    }
+    pub fn selected(&self) -> usize {
+        self.boards.iter().filter(|b| b.sel).count()
+    }
+
+    /// Add an artboard (or focus the one already showing this target). The oldest goes past the cap.
+    pub fn set_source(&mut self, img: RgbaImage, name: String, target: Option<String>) {
+        for b in &mut self.boards {
+            b.sel = false;
+        }
+        if let Some(i) = target.as_ref().and_then(|t| self.boards.iter().position(|b| b.target.as_ref() == Some(t))) {
+            self.focus = i;
+            self.boards[i].sel = true;
+            return;
+        }
+        if self.boards.len() >= MAX_BOARDS {
+            self.boards.remove(0);
+        }
+        self.apply_sel = target.clone();
+        self.boards.push(Board::new(self.next_id, img, name, target));
+        self.next_id += 1;
+        self.focus = self.boards.len() - 1;
+    }
+
+    pub fn remove(&mut self, i: usize) {
+        if i < self.boards.len() {
+            self.boards.remove(i);
+            self.focus = self.focus.min(self.boards.len().saturating_sub(1));
+        }
+    }
+
+    /// The picture that gets exported/applied from the focused artboard.
+    pub fn output(&self) -> Option<&RgbaImage> {
+        self.cur().and_then(|b| b.out.as_ref())
+    }
+
+    pub fn ensure_before(&mut self) {
+        for b in &mut self.boards {
+            b.refresh();
+        }
+    }
+
+    fn request(&self) -> StyleRequest {
+        StyleRequest { style: self.style, strength: self.strength, accent: self.accent, prompt: self.prompt.clone(), seed: self.seed }
+    }
+
+    /// Synchronous styling of the given artboards, for the command layer.
+    pub fn stylize_boards(&mut self, idx: &[usize]) -> Result<(), String> {
+        self.ensure_before();
+        self.seed = self.seed.wrapping_add(1);
+        let req = self.request();
+        let prov = self.provider.clone();
+        for &i in idx {
+            let b = self.boards.get_mut(i).ok_or("No such artboard")?;
+            let img = prov.stylize(b.before.as_ref().ok_or("Nothing to style")?, &req)?;
+            b.gen_prep = Some(b.prep.clone());
+            b.accept(img, req.style);
+            b.refresh();
+        }
+        Ok(())
+    }
+
+    /// Style every selected artboard on worker threads (each press is a new variation).
+    pub fn generate_selected(&mut self) {
+        self.ensure_before();
+        self.seed = self.seed.wrapping_add(1);
+        let req = self.request();
+        for b in self.boards.iter_mut().filter(|b| b.sel && b.busy.is_none()) {
+            let Some(src) = b.before.clone() else { continue };
+            let (prov, req) = (self.provider.clone(), req.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(prov.stylize(&src, &req));
+            });
+            b.busy = Some(rx);
+            b.gen_prep = Some(b.prep.clone());
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.boards.iter().any(|b| b.busy.is_some())
+    }
+
+    /// Collect finished jobs, refresh pictures and textures. Returns true while work is pending.
+    fn sync(&mut self, ctx: &egui::Context) -> bool {
+        if self.auto_generate && !self.boards.is_empty() {
+            self.auto_generate = false;
+            self.generate_selected();
+        }
+        let style = self.style;
+        let mut pending = false;
+        for b in &mut self.boards {
+            if let Some(rx) = &b.busy {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        b.busy = None;
+                        if let Ok(img) = res {
+                            b.accept(img, style);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => pending = true,
+                    Err(_) => b.busy = None,
+                }
+            }
+            b.refresh();
+            if b.stale {
+                b.stale = false;
+                let load = |name: String, im: &RgbaImage| ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([im.width() as usize, im.height() as usize], im.as_raw()), egui::TextureOptions::LINEAR);
+                b.tex.clear();
+                if let (Some(bf), Some(out)) = (&b.before, &b.out) {
+                    b.tex.push(load(format!("ab{}b", b.id), bf));
+                    b.tex.push(load(format!("ab{}o", b.id), out));
+                    for s in [64, 16] {
+                        b.tex.push(load(format!("ab{}_{s}", b.id), &imageops::resize(out, s, s, imageops::FilterType::Lanczos3)));
+                    }
+                }
+            }
+            if b.hist_tex.len() != b.history.len() {
+                b.hist_tex = b
+                    .history
+                    .iter()
+                    .enumerate()
+                    .map(|(k, (im, _))| {
+                        let t = imageops::resize(im, 64, 64, imageops::FilterType::Triangle);
+                        ctx.load_texture(format!("ab{}h{k}", b.id), egui::ColorImage::from_rgba_unmultiplied([64, 64], t.as_raw()), egui::TextureOptions::LINEAR)
+                    })
+                    .collect();
+            }
+        }
+        // style card thumbnails from the focused artboard (or a sample folder)
+        let key = self.cur().map(|b| (b.id, b.version, self.accent)).unwrap_or((0, 0, self.accent));
+        if self.previews_key != Some(key) {
+            self.previews_key = Some(key);
+            let base = match self.cur().and_then(|b| b.before.as_ref()) {
+                Some(b) => imageops::resize(b, 96, 96, imageops::FilterType::Triangle),
+                None => crate::folderart::render(&Default::default(), 96),
+            };
+            self.previews = Style::ALL
+                .iter()
+                .filter_map(|&st| {
+                    let req = StyleRequest { style: st, strength: 0.8, accent: self.accent, prompt: String::new(), seed: 1 };
+                    let im = LocalShader.stylize(&base, &req).ok()?;
+                    Some(ctx.load_texture(format!("pv{st:?}"), egui::ColorImage::from_rgba_unmultiplied([96, 96], im.as_raw()), egui::TextureOptions::LINEAR))
+                })
+                .collect();
+        }
+        pending
+    }
+
+    // ---------------------------------------------------------------- canvas geometry
+
+    fn world_rect(i: usize) -> Rect {
+        Rect::from_min_size(pos2(i as f32 * (BOARD + GAP), 0.0), vec2(BOARD, BOARD))
+    }
+
+    /// Zoom and pan so every artboard (with its label and previews) fits the view.
+    fn fit(&mut self, view: Vec2) {
+        let n = self.boards.len().max(1) as f32;
+        let (w, top, bottom) = (n * (BOARD + GAP) - GAP, -40.0, BOARD + 130.0);
+        self.zoom = ((view.x - 48.0) / w).min((view.y - 190.0) / (bottom - top)).clamp(0.25, 1.25);
+        self.pan = view / 2.0 - vec2(w / 2.0, (top + bottom) / 2.0) * self.zoom + vec2(0.0, 10.0);
+    }
+
+    fn zoom_at(&mut self, origin: Pos2, at: Pos2, factor: f32) {
+        let world = (at - origin - self.pan) / self.zoom;
+        self.zoom = (self.zoom * factor).clamp(0.25, 3.0);
+        self.pan = at - origin - world * self.zoom;
+    }
+
+    /// Apply the fields that changed between `old` and `new` to every selected artboard.
+    fn spread(&mut self, old: &Prep, new: &Prep) {
+        for b in self.boards.iter_mut().filter(|b| b.sel) {
+            spread_fields(old, new, &mut b.prep);
+        }
+    }
+
+    // ---------------------------------------------------------------- imported assets
+
+    fn assets(&mut self) -> &Vec<PathBuf> {
+        self.assets.get_or_insert_with(|| list_assets(&assets_dir()))
+    }
+
+    fn asset_tex(&mut self, ctx: &egui::Context, path: &Path) -> Option<egui::TextureId> {
+        self.asset_tex
+            .entry(path.to_path_buf())
+            .or_insert_with(|| {
+                let im = iconedit::load_picture(&path.to_string_lossy()).ok()?;
+                let t = imageops::resize(&im, 40, 40, imageops::FilterType::Triangle);
+                Some(ctx.load_texture(path.to_string_lossy(), egui::ColorImage::from_rgba_unmultiplied([40, 40], t.as_raw()), egui::TextureOptions::LINEAR))
+            })
+            .as_ref()
+            .map(|t| t.id())
+    }
+}
+
+/// Copy the fields that differ between `old` and `new` into `p` (batch edits keep each artboard's other values).
+pub fn spread_fields(old: &Prep, new: &Prep, p: &mut Prep) {
+    if old.scale != new.scale {
+        p.scale = new.scale;
+    }
+    if old.radius != new.radius {
+        p.radius = new.radius;
+    }
+    if old.squircle != new.squircle {
+        p.squircle = new.squircle;
+    }
+    if old.remove_bg != new.remove_bg {
+        p.remove_bg = new.remove_bg;
+    }
+    if old.shadow != new.shadow {
+        p.shadow = new.shadow;
+    }
+    if old.tint != new.tint {
+        p.tint = new.tint;
+    }
+    if old.tint_color != new.tint_color {
+        p.tint_color = new.tint_color;
+    }
+}
+
+/// An artboard name made safe for a file name.
+pub fn safe_name(name: &str) -> String {
+    let n: String = name.trim_start_matches('.').chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    if n.trim().is_empty() {
+        "icon".into()
+    } else {
+        n
+    }
+}
+
+pub fn assets_dir() -> PathBuf {
+    state::data_dir().join("assets")
+}
+
+pub fn list_assets(dir: &Path) -> Vec<PathBuf> {
+    let ok = ["png", "svg", "ico", "jpg", "jpeg", "bmp", "webp", "gif"];
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| ok.contains(&e.to_string_lossy().to_lowercase().as_str()))).collect();
+    v.sort();
+    v
+}
+
+/// Copy a picture into the assets folder, never overwriting an existing file.
+pub fn import_asset(src: &Path, dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let stem = src.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let ext = src.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    let mut dst = dir.join(format!("{stem}.{ext}"));
+    let mut k = 2;
+    while dst.exists() {
+        dst = dir.join(format!("{stem} ({k}).{ext}"));
+        k += 1;
+    }
+    std::fs::copy(src, &dst).map_err(|e| e.to_string())?;
+    Ok(dst)
+}
+
+/// Four-corner colour gradient (tl, tr, br, bl).
+fn gradient(painter: &egui::Painter, r: Rect, c: [Color32; 4]) {
+    let mut m = Mesh::default();
+    for (pos, col) in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()].into_iter().zip(c) {
+        m.colored_vertex(pos, col);
+    }
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(0, 2, 3);
+    painter.add(m);
+}
+
+fn backdrop(painter: &egui::Painter, r: Rect, kind: usize, cell: f32) {
+    match kind {
+        0 => {
+            let (c1, c2) = if p().dark { (Color32::from_rgb(54, 54, 58), Color32::from_rgb(42, 42, 46)) } else { (Color32::from_rgb(236, 236, 240), Color32::from_rgb(218, 218, 224)) };
+            painter.rect_filled(r, CornerRadius::ZERO, c1);
+            let cell = cell.max(5.0);
+            let (cols, rows) = ((r.width() / cell).ceil() as i32, (r.height() / cell).ceil() as i32);
+            for y in 0..rows {
+                for x in 0..cols {
+                    if (x + y) % 2 == 0 {
+                        let c = Rect::from_min_size(r.min + vec2(x as f32 * cell, y as f32 * cell), vec2(cell, cell)).intersect(r);
+                        painter.rect_filled(c, CornerRadius::ZERO, c2);
+                    }
+                }
+            }
+        }
+        1 => gradient(painter, r, [Color32::from_rgb(18, 24, 44), Color32::from_rgb(30, 28, 62), Color32::from_rgb(10, 42, 70), Color32::from_rgb(14, 14, 22)]),
+        _ => gradient(painter, r, [Color32::from_rgb(222, 234, 255), Color32::from_rgb(240, 236, 255), Color32::from_rgb(224, 244, 240), Color32::from_rgb(238, 240, 248)]),
+    }
+}
+
+fn cap(ui: &mut Ui, s: &str) {
+    ui.add_space(10.0);
+    ui.label(btxt(s, 11.0, p().faint).extra_letter_spacing(0.8));
+    ui.add_space(2.0);
+}
+
+fn panel_frame() -> egui::Frame {
+    let p = p();
+    egui::Frame::new().fill(p.side).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.line)).inner_margin(Margin::same(12))
+}
+
+enum CanvasAct {
+    Add(AssetRef),
+    Remove(usize),
+    ExportIco,
+}
+
+impl App {
+    /// Load an existing icon (its custom icon if set, else Windows' current one) as an artboard.
+    pub fn send_to_editor(&mut self, id: &str) {
+        let Some(it) = self.find(id).cloned() else { return };
+        let src = match self.icon_of(id) {
+            Some(loc) => {
+                let (p, i) = winsys::split_loc(&loc);
+                Src::File(p, i)
+            }
+            None => it.src.clone(),
+        };
+        match winsys::load_icon_large(&src) {
+            Some(r) => {
+                self.studio.set_source(iconedit::from_rgba(r.w, r.h, r.px), it.name.clone(), Some(it.id.clone()));
+                self.page = Page::IconEditor;
+            }
+            None => self.toast("Couldn't read that icon", true),
+        }
+    }
+
+    fn studio_load_file(&mut self, path: &Path) {
+        match iconedit::load_picture(&path.to_string_lossy()) {
+            Ok(img) => {
+                let name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                self.studio.set_source(img, name, None);
+            }
+            Err(e) => self.toast(format!("Couldn't open that picture: {e}"), true),
+        }
+    }
+
+    /// Copy pictures into Glyph's assets and open each as an artboard.
+    fn studio_import(&mut self, files: &[PathBuf]) {
+        for fp in files {
+            match import_asset(fp, &assets_dir()) {
+                Ok(dst) => self.studio_load_file(&dst),
+                Err(e) => self.toast(format!("Couldn't import {}: {e}", fp.display()), true),
+            }
+        }
+        self.studio.assets = None;
+    }
+
+    fn studio_add(&mut self, a: AssetRef) {
+        match a {
+            AssetRef::Item(id) => self.send_to_editor(&id),
+            AssetRef::File(p) => self.studio_load_file(&p),
+            AssetRef::Live => self.studio.set_source(crate::folderart::render(&self.store.live.design, iconedit::WORK), "Live Folder".into(), None),
+        }
+    }
+
+    pub fn studio_page(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() {
+            self.studio_import(&dropped);
+        }
+        if self.studio.sync(&ctx) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        let full = ui.available_rect_before_wrap();
+        let full = Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - 16.0));
+        ui.allocate_rect(full, Sense::hover());
+        let gap = 12.0;
+        let tree = full.width() > 900.0;
+        let (lw, rw) = (if tree { 236.0 } else { 0.0 }, 288.0);
+        let left = Rect::from_min_size(full.min, vec2(lw, full.height()));
+        let right = Rect::from_min_max(pos2(full.max.x - rw, full.min.y), full.max);
+        let center = Rect::from_min_max(pos2(left.max.x + if tree { gap } else { 0.0 }, full.min.y), pos2(right.min.x - gap, full.max.y));
+        if tree {
+            ui.scope_builder(UiBuilder::new().max_rect(left), |ui| self.studio_tree(ui));
+        }
+        self.studio_canvas(ui, center);
+        ui.scope_builder(UiBuilder::new().max_rect(right), |ui| self.studio_inspector(ui));
+    }
+
+    // ---------------------------------------------------------------- assets tree
+
+    fn studio_tree(&mut self, ui: &mut Ui) {
+        let p = p();
+        let ctx = ui.ctx().clone();
+        let mut add: Option<AssetRef> = None;
+        let mut delete: Option<PathBuf> = None;
+        let mut import = false;
+        panel_frame().show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            ui.horizontal(|ui| {
+                ui.label(btxt("Project Assets", 14.0, p.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    import = theme::button(ui, Kind::Ghost, ph::PLUS, "").on_hover_text("Import PNG, SVG or ICO (kept in Glyph's assets)").clicked();
+                });
+            });
+            ui.add(egui::TextEdit::singleline(&mut self.studio.tree_query).hint_text(format!("{}  Filter assets…", ph::MAGNIFYING_GLASS)).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 5)));
+            ui.add_space(4.0);
+            let q = self.studio.tree_query.trim().to_lowercase();
+            let hit = |name: &str| q.is_empty() || name.to_lowercase().contains(&q);
+            egui::ScrollArea::vertical().id_salt("ie_tree").auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let assets: Vec<PathBuf> = self.studio.assets().iter().filter(|a| hit(&a.file_stem().unwrap_or_default().to_string_lossy())).cloned().collect();
+                group(ui, ph::IMAGES, "Imported", assets.len(), true, |ui| {
+                    if assets.is_empty() {
+                        ui.label(txt("  Drop pictures here or press +", 12.0, p.faint));
+                    }
+                    for a in &assets {
+                        let tex = self.studio.asset_tex(&ctx, a);
+                        let name = a.file_name().unwrap_or_default().to_string_lossy().to_string();
+                        let resp = tree_row(ui, tex, ph::IMAGE, &name, AssetRef::File(a.clone()));
+                        resp.context_menu(|ui| {
+                            if ui.button(format!("{}  Remove from assets", ph::TRASH)).clicked() {
+                                delete = Some(a.clone());
+                                ui.close_menu();
+                            }
+                        });
+                        if resp.clicked() {
+                            add = Some(AssetRef::File(a.clone()));
+                        }
+                    }
+                });
+                for (icon, title, which, open) in [(ph::MONITOR, "Windows system", 1, true), (ph::SQUARES_FOUR, "Applications", 2, !q.is_empty()), (ph::FILE_TEXT, "File types", 0, !q.is_empty())] {
+                    let items: Vec<crate::catalog::Item> = match which {
+                        0 => &self.ft,
+                        1 => &self.win,
+                        _ => &self.apps,
+                    }
+                    .iter()
+                    .filter(|i| hit(&i.name))
+                    .take(80)
+                    .cloned()
+                    .collect();
+                    group(ui, icon, title, items.len(), open, |ui| {
+                        for it in &items {
+                            let tex = self.item_tex(it);
+                            if tree_row(ui, tex, ph::FILE, &it.name, AssetRef::Item(it.id.clone())).clicked() {
+                                add = Some(AssetRef::Item(it.id.clone()));
+                            }
+                        }
+                    });
+                }
+                if hit("live folder design") {
+                    group(ui, ph::FOLDERS, "Live Folders", 1, true, |ui| {
+                        if tree_row(ui, None, ph::FOLDER_SIMPLE, "Live Folder design", AssetRef::Live).clicked() {
+                            add = Some(AssetRef::Live);
+                        }
+                    });
+                }
+            });
+        });
+        if import {
+            if let Some(files) = rfd::FileDialog::new().add_filter("Pictures", &["png", "svg", "ico", "jpg", "jpeg", "bmp", "webp", "gif"]).pick_files() {
+                self.studio_import(&files);
+            }
+        }
+        if let Some(a) = delete {
+            // only Glyph's own copy in %APPDATA%\Glyph\assets, never the original
+            let _ = std::fs::remove_file(&a);
+            self.studio.assets = None;
+            self.studio.asset_tex.remove(&a);
+        }
+        if let Some(a) = add {
+            self.studio_add(a);
+        }
+    }
+
+    // ---------------------------------------------------------------- canvas
+
+    fn studio_canvas(&mut self, ui: &mut Ui, rect: Rect) {
+        let p = p();
+        let mut acts: Vec<CanvasAct> = vec![];
+        let resp = ui.interact(rect, Id::new("ie_canvas"), Sense::click_and_drag());
+        let st = &mut self.studio;
+        let painter = ui.painter().with_clip_rect(rect);
+        let bg = if p.dark { Color32::from_rgb(0x0C, 0x0C, 0x0E) } else { Color32::from_rgb(0xE9, 0xE9, 0xEE) };
+        painter.rect(rect, p.r(), bg, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+        if st.fitted != Some((st.boards.len(), rect.size())) {
+            st.fitted = Some((st.boards.len(), rect.size()));
+            st.fit(rect.size());
+        }
+        // dot grid that moves with the canvas
+        let step = 24.0 * st.zoom;
+        if step >= 9.0 {
+            let dot = if p.dark { Color32::from_white_alpha(26) } else { Color32::from_black_alpha(34) };
+            let x0 = rect.left() + st.pan.x.rem_euclid(step);
+            let y0 = rect.top() + st.pan.y.rem_euclid(step);
+            let mut y = y0;
+            while y < rect.bottom() {
+                let mut x = x0;
+                while x < rect.right() {
+                    painter.circle_filled(pos2(x, y), 1.1, dot);
+                    x += step;
+                }
+                y += step;
+            }
+        }
+        // zoom (Ctrl+wheel / pinch) and pan (wheel) while hovering
+        if ui.rect_contains_pointer(rect) {
+            let (zd, scroll, ptr) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.pointer.hover_pos()));
+            if zd != 1.0 {
+                if let Some(pt) = ptr {
+                    st.zoom_at(rect.min, pt, zd);
+                }
+            } else if scroll != Vec2::ZERO {
+                st.pan += scroll;
+            }
+        }
+        let to_screen = |st: &Studio, w: Rect| Rect::from_min_size(rect.min + st.pan + w.min.to_vec2() * st.zoom, w.size() * st.zoom);
+        let hit = |st: &Studio, pt: Pos2| (0..st.boards.len()).find(|&i| to_screen(st, Studio::world_rect(i)).expand(4.0).contains(pt));
+        // pointer: click selects (Ctrl/Shift adds), drag pans or (Scale tool) changes padding
+        let mods = ui.input(|i| i.modifiers);
+        if resp.clicked() {
+            if let Some(pt) = resp.interact_pointer_pos() {
+                match hit(st, pt) {
+                    Some(i) if mods.ctrl || mods.shift => {
+                        st.boards[i].sel = !st.boards[i].sel;
+                        st.focus = i;
+                    }
+                    Some(i) => {
+                        for b in &mut st.boards {
+                            b.sel = false;
+                        }
+                        st.boards[i].sel = true;
+                        st.focus = i;
+                    }
+                    None => {
+                        for b in &mut st.boards {
+                            b.sel = false;
+                        }
+                    }
+                }
+            }
+        }
+        if resp.drag_started() {
+            let on = resp.interact_pointer_pos().and_then(|pt| hit(st, pt));
+            st.scaling = st.tool == 1 && on.is_some() && !resp.dragged_by(egui::PointerButton::Middle);
+            if let (true, Some(i)) = (st.scaling, on) {
+                if !st.boards[i].sel {
+                    for b in &mut st.boards {
+                        b.sel = false;
+                    }
+                    st.boards[i].sel = true;
+                }
+                st.focus = i;
+            }
+        }
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            if st.scaling {
+                for b in st.boards.iter_mut().filter(|b| b.sel) {
+                    b.prep.scale = (b.prep.scale - d.y * 0.003).clamp(0.5, 1.0);
+                }
+            } else {
+                st.pan += d;
+            }
+        }
+        if resp.drag_stopped() {
+            st.scaling = false;
+        }
+        resp.clone().on_hover_cursor(if st.scaling || (st.tool == 1 && resp.hover_pos().and_then(|pt| hit(st, pt)).is_some()) {
+            egui::CursorIcon::ResizeVertical
+        } else if resp.dragged() {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Default
+        });
+        // keyboard: V / S tools, Ctrl+A select all, Delete removes selected artboards
+        if !ui.ctx().wants_keyboard_input() {
+            ui.input(|i| {
+                if i.key_pressed(Key::V) {
+                    st.tool = 0;
+                }
+                if i.key_pressed(Key::S) && !i.modifiers.ctrl {
+                    st.tool = 1;
+                }
+                if i.modifiers.command && i.key_pressed(Key::A) {
+                    for b in &mut st.boards {
+                        b.sel = true;
+                    }
+                }
+            });
+            if ui.input(|i| i.key_pressed(Key::Delete)) {
+                for i in (0..st.boards.len()).rev().filter(|&i| st.boards[i].sel) {
+                    acts.push(CanvasAct::Remove(i));
+                }
+            }
+        }
+
+        // artboards
+        let hover = ui.ctx().pointer_hover_pos();
+        for i in 0..st.boards.len() {
+            let r = to_screen(st, Studio::world_rect(i));
+            if !r.expand2(vec2(40.0, 140.0)).intersects(rect) {
+                continue;
+            }
+            let b = &st.boards[i];
+            let focused = i == st.focus && b.sel;
+            painter.text(r.left_top() - vec2(0.0, 8.0), Align2::LEFT_BOTTOM, elide(&b.name, ((r.width() - 24.0) / 7.0).max(6.0) as usize), theme::bf(12.5), if b.sel { p.accent } else { p.sub });
+            backdrop(&painter.with_clip_rect(r.intersect(rect)), r, st.backdrop, 16.0 * st.zoom);
+            let t = if st.show_before { b.tex.first() } else { b.tex.get(1) };
+            if let Some(t) = t {
+                painter.image(t.id(), r, UV, Color32::WHITE);
+            }
+            if b.busy.is_some() {
+                painter.rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(110));
+                ui.put(Rect::from_center_size(r.center(), vec2(30.0, 30.0)), egui::Spinner::new().size(30.0).color(Color32::WHITE));
+            }
+            if b.sel {
+                painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5_f32, p.accent), StrokeKind::Outside);
+                for c in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()] {
+                    painter.rect(Rect::from_center_size(c, vec2(8.0, 8.0)), CornerRadius::same(1), Color32::WHITE, Stroke::new(1.5_f32, p.accent), StrokeKind::Middle);
+                }
+            } else {
+                painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0_f32, p.line), StrokeKind::Outside);
+            }
+            if focused {
+                let label = format!("W: 256px / H: 256px  ·  {:.0}%", b.prep.scale * 100.0);
+                let g = painter.layout_no_wrap(label, theme::bf(11.0), Color32::WHITE);
+                let chip = Rect::from_center_size(r.center_bottom() + vec2(0.0, 16.0), g.size() + vec2(14.0, 6.0));
+                painter.rect_filled(chip, CornerRadius::same(5), p.accent);
+                painter.galley(chip.min + vec2(7.0, 3.0), g, Color32::WHITE);
+            }
+            // live 64 / 16 previews at real on-screen size
+            let y = r.bottom() + 34.0;
+            let mut x = r.left();
+            for (k, (s, tile)) in [(64.0, 80.0), (16.0, 32.0)].into_iter().enumerate() {
+                let tr = Rect::from_min_size(pos2(x, y + 80.0 - tile), vec2(tile, tile));
+                backdrop(&painter.with_clip_rect(tr.intersect(rect)), tr, st.backdrop, 8.0);
+                painter.rect_stroke(tr, CornerRadius::ZERO, Stroke::new(1.0_f32, p.line), StrokeKind::Outside);
+                if let Some(t) = b.tex.get(2 + k) {
+                    painter.image(t.id(), Rect::from_center_size(tr.center(), vec2(s, s)), UV, Color32::WHITE);
+                }
+                painter.text(pos2(tr.center().x, y + 92.0), Align2::CENTER_CENTER, format!("{s:.0}px"), f(11.0), p.faint);
+                x += tile + 14.0;
+            }
+            // close button on hover
+            let head = Rect::from_min_max(r.left_top() - vec2(0.0, 26.0), r.right_bottom());
+            if hover.is_some_and(|h| head.contains(h)) {
+                let xr = Rect::from_center_size(r.right_top() + vec2(-9.0, -15.0), vec2(18.0, 18.0));
+                let xresp = ui.interact(xr, Id::new(("ab_close", b.id)), Sense::click()).on_hover_text("Close artboard");
+                painter.rect_filled(xr, CornerRadius::same(5), if xresp.hovered() { p.card_hi } else { Color32::TRANSPARENT });
+                painter.text(xr.center(), Align2::CENTER_CENTER, ph::X, f(12.0), p.sub);
+                if xresp.clicked() {
+                    acts.push(CanvasAct::Remove(i));
+                }
+            }
+        }
+        if st.boards.is_empty() {
+            painter.text(rect.center() - vec2(0.0, 18.0), Align2::CENTER_CENTER, ph::SELECTION_PLUS, f(40.0), p.faint);
+            painter.text(rect.center() + vec2(0.0, 22.0), Align2::CENTER_CENTER, "Drop a PNG, SVG or ICO here, or pick icons from Assets", f(14.0), p.sub);
+            painter.text(rect.center() + vec2(0.0, 44.0), Align2::CENTER_CENTER, "Each one becomes a 256px artboard. Select several to style them together.", f(12.5), p.faint);
+        }
+        // drag from the Assets tree
+        if resp.dnd_hover_payload::<AssetRef>().is_some() {
+            painter.rect_stroke(rect.shrink(1.0), p.r(), Stroke::new(2.0_f32, p.accent), StrokeKind::Inside);
+            let g = painter.layout_no_wrap(format!("{}  Drop to add an artboard", ph::PLUS_CIRCLE), theme::bf(13.0), Color32::WHITE);
+            let chip = Rect::from_center_size(rect.center_bottom() - vec2(0.0, 70.0), g.size() + vec2(20.0, 10.0));
+            painter.rect_filled(chip, CornerRadius::same(8), p.accent);
+            painter.galley(chip.min + vec2(10.0, 5.0), g, Color32::WHITE);
+        }
+        if let Some(a) = resp.dnd_release_payload::<AssetRef>() {
+            acts.push(CanvasAct::Add((*a).clone()));
+        }
+
+        // floating tool pill (top)
+        let any = st.selected() > 0;
+        let all = |f: fn(&Prep) -> bool, st: &Studio| any && st.boards.iter().filter(|b| b.sel).all(|b| f(&b.prep));
+        let tools: [(&str, &str, bool, bool, &str); 5] = [
+            (ph::CURSOR, "Select", st.tool == 0, true, ""),
+            (ph::ARROWS_OUT_SIMPLE, "Scale", st.tool == 1, true, "editor.adjust scale="),
+            (ph::SQUARE, "Squircle", all(|p| p.squircle, st), any, "editor.adjust squircle=true scope=selected"),
+            (ph::ERASER, "Remove BG", all(|p| p.remove_bg, st), any, "editor.adjust remove_bg=true scope=selected"),
+            (ph::EXPORT, "Export .ICO", false, any, "editor.export format=ico scope=selected path="),
+        ];
+        let bw = 74.0;
+        let pill = Rect::from_center_size(pos2(rect.center().x, rect.top() + 42.0), vec2(bw * tools.len() as f32 + 12.0, 56.0));
+        let shadow = egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if p.dark { 110 } else { 40 }) }.as_shape(pill, p.r());
+        painter.add(shadow);
+        painter.rect(pill, p.r(), p.card, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+        let mut tool_hit = None;
+        for (k, (icon, label, on, enabled, code)) in tools.iter().enumerate() {
+            let br = Rect::from_min_size(pill.min + vec2(6.0 + k as f32 * bw, 6.0), vec2(bw, 44.0));
+            let r = ui.interact(br, Id::new(("ie_tool", k)), if *enabled { Sense::click() } else { Sense::hover() });
+            if *on {
+                painter.rect_filled(br, p.rs(), p.accent_soft);
+            } else if r.hovered() && *enabled {
+                painter.rect_filled(br, p.rs(), p.card_hi);
+            }
+            let c = if !enabled { p.faint } else if *on { p.accent } else { p.text };
+            painter.text(br.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, *icon, f(17.0), c);
+            painter.text(br.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, *label, f(11.0), if *on { p.accent } else { p.sub });
+            let hint = match k {
+                0 => "Select (V)",
+                1 => "Scale / padding: drag up or down on an artboard (S)",
+                2 => "Squircle mask on the selected artboards",
+                3 => "Remove the solid background on the selected artboards",
+                _ => "Export the selected artboards as .ico",
+            };
+            if theme::code_hint(r.on_hover_text(hint), code).clicked() && *enabled {
+                tool_hit = Some(k);
+            }
+        }
+        match tool_hit {
+            Some(0) => st.tool = 0,
+            Some(1) => st.tool = 1,
+            Some(2) => {
+                let v = !all(|p| p.squircle, st);
+                st.boards.iter_mut().filter(|b| b.sel).for_each(|b| b.prep.squircle = v);
+            }
+            Some(3) => {
+                let v = !all(|p| p.remove_bg, st);
+                st.boards.iter_mut().filter(|b| b.sel).for_each(|b| b.prep.remove_bg = v);
+            }
+            Some(4) => acts.push(CanvasAct::ExportIco),
+            _ => {}
+        }
+
+        // status pill (bottom): zoom, counts, before/after, backdrop
+        let bar = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 30.0), vec2(470.0, 36.0));
+        painter.rect(bar, CornerRadius::same(18), p.card, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+        let mut x = bar.left() + 10.0;
+        let mut btn = |painter: &egui::Painter, w: f32, text: String, on: bool, id: &str, hint: &str| -> bool {
+            let br = Rect::from_min_size(pos2(x, bar.top() + 5.0), vec2(w, 26.0));
+            x += w + 2.0;
+            let r = ui.interact(br, Id::new(("ie_bar", id)), Sense::click()).on_hover_text(hint);
+            if on || r.hovered() {
+                painter.rect_filled(br, CornerRadius::same(13), if on { p.accent_soft } else { p.card_hi });
+            }
+            painter.text(br.center(), Align2::CENTER_CENTER, text, f(12.5), if on { p.accent } else { p.text });
+            r.clicked()
+        };
+        let center = rect.center();
+        if btn(&painter, 26.0, ph::MINUS.into(), false, "zo", "Zoom out") {
+            st.zoom_at(rect.min, center, 1.0 / 1.2);
+        }
+        let zl = format!("{:.0}%", st.zoom * 100.0);
+        if btn(&painter, 52.0, zl, false, "z100", "Actual size") {
+            st.zoom_at(rect.min, center, 1.0 / st.zoom);
+        }
+        if btn(&painter, 26.0, ph::PLUS.into(), false, "zi", "Zoom in") {
+            st.zoom_at(rect.min, center, 1.2);
+        }
+        if btn(&painter, 46.0, format!("{} Fit", ph::CORNERS_OUT), false, "fit", "Fit all artboards") {
+            st.fit(rect.size());
+        }
+        let n = st.boards.len();
+        let counts = format!("{} {n} artboard{}  ·  {} selected", ph::STACK, if n == 1 { "" } else { "s" }, st.selected());
+        btn(&painter, 170.0, counts, false, "count", "Ctrl+A selects all, Delete closes the selected");
+        let before = st.show_before;
+        if btn(&painter, 82.0, if before { "Before".into() } else { "After".into() }, before, "ba", "Show the original (before) or the styled result (after)") {
+            st.show_before = !before;
+        }
+        let bd = [ph::CHECKERBOARD, ph::MOON, ph::SUN][st.backdrop.min(2)];
+        if btn(&painter, 30.0, bd.into(), false, "bd", "Backdrop: checker, dark, light") {
+            st.backdrop = (st.backdrop + 1) % 3;
+        }
+
+        for a in acts {
+            match a {
+                CanvasAct::Add(a) => self.studio_add(a),
+                CanvasAct::Remove(i) => self.studio.remove(i),
+                CanvasAct::ExportIco => self.studio_export_selected(),
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- inspector
+
+    fn studio_inspector(&mut self, ui: &mut Ui) {
+        let p = p();
+        let mut gen = false;
+        let mut apply = false;
+        let mut export_png = false;
+        panel_frame().show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            egui::ScrollArea::vertical().id_salt("ie_insp").auto_shrink([false, false]).show(ui, |ui| {
+                let st = &mut self.studio;
+                let n = st.selected();
+                ui.horizontal(|ui| {
+                    ui.label(txt(ph::SLIDERS_HORIZONTAL, 16.0, p.accent));
+                    let title = match (n, st.cur()) {
+                        (0, _) | (_, None) => "Properties".to_string(),
+                        (1, Some(b)) => elide(&b.name, 26),
+                        _ => format!("{n} artboards selected"),
+                    };
+                    ui.label(btxt(title, 14.5, p.text));
+                });
+                cap(ui, "STYLE PRESETS");
+                for (k, s) in Style::ALL.iter().enumerate() {
+                    let on = st.style == *s;
+                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+                    let fill = if on { p.accent_soft } else if resp.hovered() { p.card_hi } else { p.card };
+                    ui.painter().rect(r, p.rs(), fill, Stroke::new(1.0_f32, if on { p.accent } else { p.line }), StrokeKind::Inside);
+                    let th = Rect::from_min_size(r.min + vec2(6.0, 6.0), vec2(38.0, 38.0));
+                    if let Some(t) = st.previews.get(k) {
+                        ui.painter().image(t.id(), th, UV, Color32::WHITE);
+                    }
+                    ui.painter().text(pos2(th.right() + 10.0, r.top() + 17.0), Align2::LEFT_CENTER, s.name(), theme::bf(13.5), p.text);
+                    ui.painter().text(pos2(th.right() + 10.0, r.top() + 34.0), Align2::LEFT_CENTER, elide(s.blurb(), 30), f(11.0), p.sub);
+                    let code = format!("editor.stylize style={}", crate::actions::style_code(*s));
+                    if theme::code_hint(resp.on_hover_text(s.blurb()).on_hover_cursor(egui::CursorIcon::PointingHand), &code).clicked() {
+                        st.style = *s;
+                    }
+                    ui.add_space(4.0);
+                }
+                ui.label(btxt("Prompt modifier", 13.0, p.text));
+                ui.add(egui::TextEdit::singleline(&mut st.prompt).hint_text("warm, neon, pastel, ocean, night…").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
+                ui.add_space(4.0);
+                ui.label(btxt("Style strength", 13.0, p.text));
+                theme::slider(ui, &mut st.strength, 0.0..=1.0, true);
+                ui.horizontal(|ui| {
+                    ui.label(txt("Engine", 12.5, p.sub));
+                    let name = st.provider.name();
+                    egui::ComboBox::from_id_salt("ie_provider").selected_text(txt(name, 12.5, p.text)).width(ui.available_width() - 6.0).show_ui(ui, |ui| {
+                        // shortcut: only the offline shader ships; an AI image-to-image provider plugs in here via IconStylizerProvider
+                        let _ = ui.selectable_label(true, name);
+                    });
+                });
+                ui.add_space(6.0);
+                let busy = st.busy();
+                let ready = n > 0 && !busy;
+                let label = if busy { "Generating…".to_string() } else if n > 1 { format!("Generate for {n}") } else { "Generate Style".to_string() };
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), if ready { Sense::click() } else { Sense::hover() });
+                let fill = if ready && resp.hovered() { theme::lerp(p.accent, Color32::WHITE, 0.12) } else { p.accent };
+                ui.painter().rect_filled(r, p.rs(), if ready || busy { fill } else { p.card_hi });
+                if busy {
+                    ui.put(Rect::from_center_size(r.left_center() + vec2(24.0, 0.0), vec2(16.0, 16.0)), egui::Spinner::new().size(16.0).color(Color32::WHITE));
+                }
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}  {label}", ph::SPARKLE), theme::bf(14.0), if ready || busy { Color32::WHITE } else { p.faint });
+                gen = theme::code_hint(resp, &format!("editor.stylize style={}", crate::actions::style_code(st.style))).clicked() && ready;
+                if st.cur().is_some_and(|b| b.after.is_some() && b.gen_prep.as_ref() != Some(&b.prep)) {
+                    ui.label(txt(format!("{}  Adjusted since the last Generate", ph::INFO), 12.0, p.warn));
+                }
+
+                cap(ui, "ADJUSTMENTS");
+                let Some(old) = st.cur().map(|b| b.prep.clone()) else {
+                    ui.label(txt("Add an artboard to adjust it.", 12.5, p.sub));
+                    return;
+                };
+                let mut np = old.clone();
+                ui.label(btxt("Padding / scale", 12.5, p.text));
+                theme::slider(ui, &mut np.scale, 0.5..=1.0, true);
+                ui.label(btxt("Corner radius", 12.5, p.text));
+                theme::slider(ui, &mut np.radius, 0.0..=1.0, true);
+                ui.label(btxt("Drop shadow", 12.5, p.text));
+                theme::slider(ui, &mut np.shadow, 0.0..=1.0, true);
+                ui.label(btxt("Accent tint", 12.5, p.text));
+                theme::slider(ui, &mut np.tint, 0.0..=1.0, true);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for a in theme::ACCENTS {
+                        let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                        ui.painter().circle_filled(r.center(), 9.0, Color32::from_rgb(a[0], a[1], a[2]));
+                        if np.tint_color == a {
+                            ui.painter().circle_stroke(r.center(), 11.0, Stroke::new(2.0_f32, p.text));
+                        }
+                        if resp.clicked() {
+                            np.tint_color = a;
+                            st.accent = a;
+                            if np.tint == 0.0 {
+                                np.tint = 0.5;
+                            }
+                        }
+                    }
+                });
+                for (label, v) in [("Squircle mask", &mut np.squircle), ("Remove background", &mut np.remove_bg)] {
+                    ui.horizontal(|ui| {
+                        ui.label(txt(label, 12.5, p.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| toggle(ui, v));
+                    });
+                }
+                if np != old {
+                    if let Some(b) = st.cur_mut() {
+                        b.sel = true;
+                    }
+                    st.spread(&old, &np);
+                }
+
+                cap(ui, "VARIATIONS");
+                if let Some(b) = st.cur_mut() {
+                    if b.history.is_empty() {
+                        ui.label(txt("Each Generate adds one here. Click to bring it back.", 12.0, p.sub));
+                    }
+                    let mut pick = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for (k, t) in b.hist_tex.iter().enumerate() {
+                            let (r, resp) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
+                            backdrop(&ui.painter().with_clip_rect(r), r, 0, 6.0);
+                            ui.painter().image(t.id(), r.shrink(3.0), UV, Color32::WHITE);
+                            let sel = b.after.as_ref() == Some(&b.history[k].0);
+                            ui.painter().rect_stroke(r, CornerRadius::same(6), Stroke::new(if sel { 2.0_f32 } else { 1.0_f32 }, if sel { p.accent } else { p.line }), StrokeKind::Inside);
+                            if resp.on_hover_text(b.history[k].1.name()).clicked() {
+                                pick = Some(k);
+                            }
+                        }
+                    });
+                    if let Some(k) = pick {
+                        b.after = Some(b.history[k].0.clone());
+                        b.stale = true;
+                    }
+                }
+                ui.add_space(12.0);
+                let has = st.output().is_some();
+                ui.add_enabled_ui(has, |ui| {
+                    apply = theme::code_hint(theme::button(ui, Kind::Primary, ph::TARGET, "Apply to Target…"), "editor.apply id=").clicked();
+                    export_png = theme::code_hint(theme::button(ui, Kind::Secondary, ph::IMAGE, "Export PNG"), "editor.export format=png path=").clicked();
+                });
+            });
+        });
+        if gen {
+            self.studio.generate_selected();
+        }
+        if apply {
+            self.studio.apply_open = true;
+            self.studio.apply_query.clear();
+            self.studio.apply_sel = self.studio.cur().and_then(|b| b.target.clone());
+        }
+        if export_png {
+            self.studio_export_one(false);
+        }
+    }
+
+    fn studio_export_one(&mut self, ico: bool) {
+        self.studio.ensure_before();
+        let Some(img) = self.studio.output().cloned() else { return };
+        let name = safe_name(&self.studio.name());
+        let (ext, label) = if ico { ("ico", "Icon") } else { ("png", "PNG picture") };
+        let Some(path) = rfd::FileDialog::new().set_file_name(format!("{name}-styled.{ext}")).add_filter(label, &[ext]).save_file() else { return };
+        let res = if ico { iconedit::export_ico(&img, &path) } else { iconedit::export_png(&img, &path) };
+        match res {
+            Ok(()) => {
+                self.store.log(ph::DOWNLOAD_SIMPLE, format!("Exported {}", path.file_name().unwrap_or_default().to_string_lossy()));
+                self.store.save();
+                self.toast(format!("Saved {}", path.display()), false);
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// One selected artboard: save-as dialog. Several: pick a folder, one .ico each.
+    fn studio_export_selected(&mut self) {
+        self.studio.ensure_before();
+        if self.studio.selected() <= 1 {
+            if let Some(i) = self.studio.boards.iter().position(|b| b.sel) {
+                self.studio.focus = i;
+            }
+            return self.studio_export_one(true);
+        }
+        let Some(dir) = rfd::FileDialog::new().set_title("Folder for the exported icons").pick_folder() else { return };
+        let (mut ok, mut failed) = (0, 0);
+        for b in self.studio.boards.iter().filter(|b| b.sel) {
+            let Some(img) = &b.out else { continue };
+            let mut path = dir.join(format!("{}-styled.ico", safe_name(&b.name)));
+            let mut k = 2;
+            while path.exists() {
+                path = dir.join(format!("{}-styled ({k}).ico", safe_name(&b.name)));
+                k += 1;
+            }
+            if iconedit::export_ico(img, &path).is_ok() {
+                ok += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        self.store.log(ph::DOWNLOAD_SIMPLE, format!("Exported {ok} icons"));
+        self.store.save();
+        self.toast(if failed == 0 { format!("Exported {ok} icons to {}", dir.display()) } else { format!("Exported {ok}, {failed} failed") }, failed > 0);
+    }
+
+    pub fn studio_apply_modal(&mut self, ctx: &egui::Context) {
+        if !self.studio.apply_open {
+            return;
+        }
+        let p = p();
+        let mut close = false;
+        let mut apply = None;
+        let target = self.studio.cur().and_then(|b| b.target.clone());
+        let m = egui::Modal::new(Id::new("ie_apply")).frame(egui::Frame::new().fill(p.card).corner_radius(p.r()).inner_margin(Margin::same(24)).stroke(Stroke::new(1.0_f32, p.line))).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.label(btxt("Apply to…", 20.0, p.text));
+            ui.label(txt(format!("Pick the folder, file type or app that should get {}.", elide(&self.studio.name(), 30)), 13.5, p.sub));
+            ui.add_space(8.0);
+            ui.add(egui::TextEdit::singleline(&mut self.studio.apply_query).hint_text("Search .pdf, Downloads Folder, an app…").desired_width(f32::INFINITY).margin(Margin::symmetric(10, 7)));
+            let q = self.studio.apply_query.trim().to_lowercase();
+            let rows: Vec<(String, &'static str)> = self
+                .ft
+                .iter()
+                .map(|i| (i, "File type"))
+                .chain(self.win.iter().map(|i| (i, "Windows")))
+                .chain(self.apps.iter().map(|i| (i, "App")))
+                .filter(|(i, _)| q.is_empty() && target.as_deref() == Some(i.id.as_str()) || (!q.is_empty() && i.name.to_lowercase().contains(&q)) || (q.is_empty() && i.id.starts_with("dir:")))
+                .take(80)
+                .map(|(i, k)| (i.id.clone(), k))
+                .collect();
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.label(txt("Nothing matches. Try another name.", 13.0, p.sub));
+                }
+                for (id, kind) in rows {
+                    let Some(it) = self.find(&id).cloned() else { continue };
+                    let sel = self.studio.apply_sel.as_deref() == Some(id.as_str());
+                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+                    ui.painter().rect_filled(r, p.rs(), if sel { p.accent_soft } else if resp.hovered() { p.card_hi } else { Color32::TRANSPARENT });
+                    if let Some(t) = self.item_tex(&it) {
+                        ui.painter().image(t, Rect::from_center_size(r.left_center() + vec2(22.0, 0.0), vec2(26.0, 26.0)), UV, Color32::WHITE);
+                    }
+                    ui.painter().text(r.left_center() + vec2(46.0, 0.0), Align2::LEFT_CENTER, &it.name, theme::bf(14.0), p.text);
+                    let extra = if it.admin { format!("{}  {kind}", ph::SHIELD) } else { kind.to_string() };
+                    ui.painter().text(r.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, extra, f(12.0), p.faint);
+                    if resp.clicked() {
+                        self.studio.apply_sel = Some(id.clone());
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ok = self.studio.apply_sel.is_some();
+                if ui.add_enabled_ui(ok, |ui| theme::button(ui, Kind::Primary, ph::CHECK, "Apply")).inner.clicked() {
+                    apply = self.studio.apply_sel.clone();
+                }
+                if theme::button(ui, Kind::Secondary, "", "Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if m.should_close() {
+            close = true;
+        }
+        if let (Some(id), Some(img)) = (apply, self.studio.output().cloned()) {
+            let path = state::data_dir().join("icons").join(format!("styled-{}-{}.ico", state::now(), self.studio.seed));
+            match iconedit::export_ico(&img, &path) {
+                Ok(()) => {
+                    self.set_icon(&id, format!("{},0", path.display()));
+                    close = true;
+                }
+                Err(e) => self.toast(e, true),
+            }
+        }
+        if close {
+            self.studio.apply_open = false;
+        }
+    }
+}
+
+/// Collapsible tree group with a count.
+fn group(ui: &mut Ui, icon: &str, title: &str, n: usize, open: bool, body: impl FnOnce(&mut Ui)) {
+    let p = p();
+    egui::CollapsingHeader::new(btxt(format!("{icon}  {title}"), 12.5, p.text)).id_salt(title).default_open(open).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        body(ui);
+    })
+    .header_response
+    .on_hover_text(format!("{n} items"));
+}
+
+/// One draggable, clickable tree row.
+fn tree_row(ui: &mut Ui, tex: Option<egui::TextureId>, glyph: &str, name: &str, payload: AssetRef) -> egui::Response {
+    let p = p();
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click_and_drag());
+    if resp.drag_started() {
+        resp.dnd_set_drag_payload(payload);
+    }
+    if resp.hovered() || resp.dragged() {
+        ui.painter().rect_filled(r, p.rs(), p.card_hi);
+    }
+    let ic = Rect::from_center_size(pos2(r.left() + 13.0, r.center().y), vec2(18.0, 18.0));
+    match tex {
+        Some(t) => {
+            ui.painter().image(t, ic, UV, Color32::WHITE);
+        }
+        None => {
+            ui.painter().text(ic.center(), Align2::CENTER_CENTER, glyph, f(15.0), p.accent);
+        }
+    }
+    ui.painter().text(pos2(r.left() + 30.0, r.center().y), Align2::LEFT_CENTER, elide(name, ((r.width() - 36.0) / 6.6).max(6.0) as usize), f(12.5), p.text);
+    let resp = resp.on_hover_text(format!("{name}\nClick or drag onto the canvas"));
+    if resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn img(c: u8) -> RgbaImage {
+        RgbaImage::from_pixel(64, 64, image::Rgba([c, c, 255, 255]))
+    }
+
+    #[test]
+    fn artboards_add_focus_existing_and_cap() {
+        let mut s = Studio::default();
+        s.set_source(img(1), "a".into(), Some("ft:.a".into()));
+        s.set_source(img(2), "b".into(), Some("ft:.b".into()));
+        assert_eq!((s.boards.len(), s.focus, s.selected()), (2, 1, 1));
+        s.set_source(img(3), "a again".into(), Some("ft:.a".into()));
+        assert_eq!((s.boards.len(), s.focus), (2, 0), "re-opening a target focuses its artboard");
+        assert!(s.boards[0].sel && !s.boards[1].sel);
+        for k in 0..20 {
+            s.set_source(img(k), format!("x{k}"), None);
+        }
+        assert_eq!(s.boards.len(), MAX_BOARDS);
+        assert_eq!(s.cur().unwrap().name, "x19");
+        s.remove(s.focus);
+        assert!(s.focus < s.boards.len());
+    }
+
+    #[test]
+    fn batch_generate_styles_only_selected() {
+        let ctx = egui::Context::default();
+        let mut s = Studio::default();
+        for k in 0..3 {
+            s.set_source(img(k * 40), format!("b{k}"), None);
+        }
+        s.boards[0].sel = true;
+        s.boards[1].sel = false;
+        s.boards[2].sel = true;
+        s.generate_selected();
+        let t0 = std::time::Instant::now();
+        while s.sync(&ctx) && t0.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(s.boards[0].after.is_some() && s.boards[2].after.is_some());
+        assert!(s.boards[1].after.is_none(), "unselected artboard untouched");
+        assert_eq!(s.boards[0].tex.len(), 4, "before, out, 64, 16");
+    }
+
+    #[test]
+    fn spread_copies_only_changed_fields_to_selection() {
+        let mut s = Studio::default();
+        s.set_source(img(1), "a".into(), None);
+        s.set_source(img(2), "b".into(), None);
+        s.boards[0].prep.radius = 0.4;
+        for b in &mut s.boards {
+            b.sel = true;
+        }
+        let old = s.boards[1].prep.clone();
+        let new = Prep { shadow: 0.6, ..old.clone() };
+        s.spread(&old, &new);
+        assert_eq!(s.boards[0].prep.shadow, 0.6);
+        assert_eq!(s.boards[0].prep.radius, 0.4, "untouched fields keep their own value");
+    }
+
+    #[test]
+    fn imported_assets_persist_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("glyph-assets-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = std::env::temp_dir().join(format!("glyph-src-{}.png", std::process::id()));
+        img(9).save(&src).unwrap();
+        let a = import_asset(&src, &dir).unwrap();
+        let b = import_asset(&src, &dir).unwrap();
+        assert_ne!(a, b, "second import gets a new name");
+        assert_eq!(list_assets(&dir).len(), 2, "a fresh listing (next session) still sees both");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&src);
+    }
+}
