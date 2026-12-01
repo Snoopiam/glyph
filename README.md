@@ -114,7 +114,7 @@ Needs Rust (MSVC, or GNU with MinGW `dlltool` on PATH).
 
 Developer flags: `--screenshot out.png` renders ~120 frames, saves a picture and exits;
 `--page overview|windows|apps|files[:0|1|2]|live|profiles|editor|settings[:tab]` opens a page directly
-(the number picks list / column / grid); `--light` forces light mode; `--scroll-end` scrolls Settings
+(the number picks list / column / grid); `--light` forces light mode; `--style glass|mesh|skeuo|neu|line` picks the editor style; `--scroll-end` scrolls Settings
 to the bottom; `--minimized` starts minimized.
 
 ## Releases

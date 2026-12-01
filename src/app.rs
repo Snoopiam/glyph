@@ -217,6 +217,12 @@ impl App {
                 for (k, b) in self.studio.boards.iter_mut().enumerate() {
                     b.sel = k != 1 || n < 3;
                 }
+                // --style glass|mesh|skeuo|neu|line picks the style for the check picture
+                if let Some(st) = std::env::args().skip_while(|a| a != "--style").nth(1) {
+                    if let Some(st) = crate::iconedit::Style::ALL.into_iter().find(|s| crate::actions::style_code(*s) == st) {
+                        self.studio.style = st;
+                    }
+                }
                 self.studio.auto_generate = true;
                 Page::IconEditor
             }

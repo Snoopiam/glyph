@@ -225,6 +225,16 @@ impl Studio {
         }
     }
 
+    /// Back to the original icon: no style, default adjustments (history is kept).
+    pub fn reset_selected(&mut self) {
+        for b in self.boards.iter_mut().filter(|b| b.sel) {
+            b.prep = Prep::default();
+            b.after = None;
+            b.gen_prep = None;
+            b.stale = true;
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.boards.iter().any(|b| b.busy.is_some())
     }
@@ -839,7 +849,7 @@ impl App {
         let tools: [(&str, &str, bool, bool, &str); 4] = [
             (ph::CURSOR, "Select", st.tool == 0, true, ""),
             (ph::ARROWS_OUT_SIMPLE, "Scale", st.tool == 1, true, "editor.adjust scale="),
-            (ph::CORNERS_OUT, "Fit View", false, !st.boards.is_empty(), ""),
+            (ph::ARROW_COUNTER_CLOCKWISE, "Reset", false, any, ""),
             (ph::EXPORT, "Export .ICO", false, any, "editor.export format=ico scope=selected path="),
         ];
         let bw = 74.0;
@@ -862,7 +872,7 @@ impl App {
             let hint = match k {
                 0 => "Select (V)",
                 1 => "Drag up/down on artboard to resize icon padding (S)",
-                2 => "Fit all artboards in view",
+                2 => "Clear the style and adjustments on the selected artboards (back to the original icon)",
                 _ => "Export the selected artboards as .ico",
             };
             if theme::code_hint(r.on_hover_text(hint), code).clicked() && *enabled {
@@ -872,13 +882,13 @@ impl App {
         match tool_hit {
             Some(0) => st.tool = 0,
             Some(1) => st.tool = 1,
-            Some(2) => st.fit(rect.size()),
+            Some(2) => st.reset_selected(),
             Some(3) => acts.push(CanvasAct::ExportIco),
             _ => {}
         }
 
         // status pill (bottom): zoom, counts, before/after, backdrop
-        let bar = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 30.0), vec2(420.0, 36.0));
+        let bar = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 30.0), vec2(470.0, 36.0));
         painter.rect(bar, CornerRadius::same(18), p.card, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
         let mut x = bar.left() + 10.0;
         let mut btn = |painter: &egui::Painter, w: f32, text: String, on: bool, id: &str, hint: &str| -> bool {
@@ -901,6 +911,9 @@ impl App {
         }
         if btn(&painter, 26.0, ph::PLUS.into(), false, "zi", "Zoom in") {
             st.zoom_at(rect.min, center, 1.2);
+        }
+        if btn(&painter, 46.0, format!("{} Fit", ph::CORNERS_OUT), false, "fit", "Fit all artboards in view") {
+            st.fit(rect.size());
         }
         let n = st.boards.len();
         let counts = format!("{} {n} artboard{}  ·  {} selected", ph::STACK, if n == 1 { "" } else { "s" }, st.selected());
@@ -1300,6 +1313,25 @@ mod tests {
         assert!(s.boards[0].after.is_some() && s.boards[2].after.is_some());
         assert!(s.boards[1].after.is_none(), "unselected artboard untouched");
         assert_eq!(s.boards[0].tex.len(), 4, "before, out, 64, 16");
+    }
+
+    #[test]
+    fn reset_restores_the_original_on_selected_only() {
+        let mut s = Studio::default();
+        s.set_source(img(1), "a".into(), None);
+        s.set_source(img(2), "b".into(), None);
+        for b in &mut s.boards {
+            b.prep.shadow = 0.5;
+            b.after = Some(img(9));
+        }
+        s.boards[0].sel = true;
+        s.boards[1].sel = false;
+        s.reset_selected();
+        assert!(s.boards[0].after.is_none() && s.boards[0].prep == Prep::default());
+        assert!(s.boards[1].after.is_some() && s.boards[1].prep.shadow == 0.5, "unselected artboard untouched");
+        s.ensure_before();
+        let expect = iconedit::finish(&iconedit::preprocess(&img(1), &Prep::default()), &Prep::default());
+        assert_eq!(s.boards[0].out.as_ref(), Some(&expect), "shows the unmodified icon again");
     }
 
     #[test]

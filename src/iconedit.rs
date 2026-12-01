@@ -407,6 +407,11 @@ impl Canvas {
         p[3] = a + p[3] * (1.0 - a);
     }
     /// Composite a straight-alpha image on top.
+    /// Blurred copy of the canvas (premultiplied channels), for frosted-glass backdrops.
+    fn blurred(&self, r: usize) -> Vec<[f32; 4]> {
+        let ch: Vec<Vec<f32>> = (0..4).map(|c| blur(&self.px.iter().map(|p| p[c]).collect::<Vec<_>>(), self.n, r)).collect();
+        (0..self.px.len()).map(|i| [ch[0][i], ch[1][i], ch[2][i], ch[3][i]]).collect()
+    }
     fn over_img(&mut self, img: &RgbaImage, op: f32) {
         for (i, px) in img.pixels().enumerate() {
             let c = px.0;
@@ -486,6 +491,24 @@ fn tile_cov(n: usize, inset: f32, r: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Light on the subject's top-left edges, shade on its bottom-right ones (o = edge width in px).
+fn edge_light(cv: &mut Canvas, a: &[f32], n: usize, o: i32, light: f32, dark: f32) {
+    let at = |x: i32, y: i32| if x < 0 || y < 0 || x >= n as i32 || y >= n as i32 { 0.0 } else { a[y as usize * n + x as usize] };
+    for y in 0..n as i32 {
+        for x in 0..n as i32 {
+            let here = at(x, y);
+            if here <= 0.0 {
+                continue;
+            }
+            let i = y as usize * n + x as usize;
+            let tl = (here - at(x - o, y - o).min(at(x, y - o)).min(at(x - o, y))).max(0.0);
+            let br = (here - at(x + o, y + o).min(at(x, y + o)).min(at(x + o, y))).max(0.0);
+            cv.over(i, [1.0; 3], tl * light);
+            cv.over(i, [0.0; 3], br * dark);
+        }
+    }
+}
+
 fn drop_shadow(cv: &mut Canvas, a: &[f32], dy: i32, r: usize, op: f32) {
     let n = cv.n;
     let b = blur(a, n, r);
@@ -532,8 +555,29 @@ fn glass(src: &RgbaImage, acc: C3, s: f32, seed: u32) -> RgbaImage {
     }
     let icon = place(src, 0.56);
     let a = alpha(&icon);
-    drop_shadow(&mut cv, &a, (nf * 0.02) as i32, (nf * 0.025) as usize, 0.35 * s);
-    cv.over_img(&icon, 1.0);
+    drop_shadow(&mut cv, &a, (nf * 0.02) as i32, (nf * 0.025) as usize, 0.28 * s);
+    // frosted acrylic: blur what's behind the symbol, then lay a translucent milky body over it
+    let back = cv.blurred((nf * 0.025) as usize + 1);
+    for (i, px) in icon.pixels().enumerate() {
+        if a[i] <= 0.0 {
+            continue;
+        }
+        let k = a[i];
+        for c in 0..4 {
+            cv.px[i][c] = cv.px[i][c] * (1.0 - k) + back[i][c] * k;
+        }
+        let orig = c3([px.0[0], px.0[1], px.0[2]]);
+        let l = 0.3 * orig[0] + 0.59 * orig[1] + 0.11 * orig[2];
+        // the symbol's own colour, washed toward frosted white; lighter parts read more opaque
+        let body = mix(mix(orig, [1.0; 3], 0.36), mix(c2, [1.0; 3], 0.6), 0.2);
+        cv.over(i, body, k * (0.66 + 0.12 * l) * (0.6 + 0.4 * s));
+        // diagonal glass reflection across the symbol
+        let (u, v) = (((i % n) as f32 + 0.5) / nf, ((i / n) as f32 + 0.5) / nf);
+        let t = (u + v - 0.78) / 0.07;
+        cv.over(i, [1.0; 3], (-t * t).exp() * 0.28 * k * s);
+    }
+    // crisp ~1.5px specular rim on the top-left edges, faint shade bottom-right
+    edge_light(&mut cv, &a, n, (nf / 340.0).max(1.0) as i32, 0.95 * s, 0.22 * s);
     cv.image()
 }
 
@@ -608,6 +652,16 @@ fn skeuo(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
     let a = alpha(&icon);
     drop_shadow(&mut cv, &a, (nf * 0.015) as i32, (nf * 0.012) as usize, 0.55 * s);
     cv.over_img(&icon, 1.0);
+    // the subject as a physical object: micro-bevel plus a glassy glare over its upper part
+    edge_light(&mut cv, &a, n, (nf / 300.0).max(1.0) as i32, 0.6 * s, 0.4 * s);
+    for i in 0..n * n {
+        if a[i] <= 0.0 {
+            continue;
+        }
+        let (u, v) = (((i % n) as f32 + 0.5) / nf, ((i / n) as f32 + 0.5) / nf);
+        let glare = (1.0 - ((u - 0.46) / 0.3).hypot((v - 0.33) / 0.14)).clamp(0.0, 1.0);
+        cv.over(i, [1.0; 3], glare.powf(0.7) * 0.32 * s * a[i]);
+    }
     cv.image()
 }
 
@@ -684,14 +738,15 @@ fn line(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
             let outline = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dy)| at(&a, x + dx, y + dy) < 0.5);
             let gx = at(&lum, x + 1, y - 1) + 2.0 * at(&lum, x + 1, y) + at(&lum, x + 1, y + 1) - at(&lum, x - 1, y - 1) - 2.0 * at(&lum, x - 1, y) - at(&lum, x - 1, y + 1);
             let gy = at(&lum, x - 1, y + 1) + 2.0 * at(&lum, x, y + 1) + at(&lum, x + 1, y + 1) - at(&lum, x - 1, y - 1) - 2.0 * at(&lum, x, y - 1) - at(&lum, x + 1, y - 1);
-            mask[y as usize * n + x as usize] = outline || gx.hypot(gy) > 0.6;
+            mask[y as usize * n + x as usize] = outline || gx.hypot(gy) > 0.5; // gx, gy weighted equally: horizontal edges count as much as vertical
         }
     }
     // morphological closing bridges small gaps, then lone specks are dropped
     let k = (n / 128).max(1) as i64;
     let mask = morph(&morph(&mask, n, k, true), n, k, false);
     let edges = despeckle(&mask, n, (n / 64).max(2) as i64, 6);
-    let w = n as f32 * (0.007 + 0.013 * s);
+    // fuller strokes (~2.5px at 256) so thin top/bottom edges survive the 64/32/16px downscales
+    let w = n as f32 * (0.0098 + 0.008 * s);
     let r = (w / 2.0 + 1.0).ceil() as i64;
     let mut cov = vec![0.0f32; n * n];
     for (ex, ey) in edges {
@@ -820,6 +875,38 @@ mod tests {
         assert!(inside < 40, "{inside} stray interior pixels");
         let edge = (20..108).filter(|&y| out.get_pixel(20, y).0[3] > 60).count();
         assert!(edge > 80, "outline is continuous ({edge}/88 rows)");
+    }
+
+    #[test]
+    fn line_strokes_are_as_bold_horizontally_as_vertically() {
+        // a "monitor": light bezel, dark screen; top edge must be as thick as the sides
+        let mut im = RgbaImage::new(256, 256);
+        for y in 60..180 {
+            for x in 40..216 {
+                let screen = (72..168).contains(&y) && (52..204).contains(&x);
+                im.put_pixel(x, y, if screen { image::Rgba([30, 60, 120, 255]) } else { image::Rgba([220, 220, 225, 255]) });
+            }
+        }
+        let out = LocalShader.stylize(&im, &req(Style::Line)).unwrap();
+        let thick = |pts: Vec<(u32, u32)>| pts.into_iter().filter(|&(x, y)| out.get_pixel(x, y).0[3] > 128).count() as i32;
+        let top = thick((40..90).map(|y| (128, y)).collect());
+        let left = thick((20..70).map(|x| (x, 120)).collect());
+        assert!(top >= 4 && (top - left).abs() <= 1, "top stroke {top}px vs left {left}px");
+    }
+
+    #[test]
+    fn glass_turns_the_symbol_translucent_with_a_bright_rim() {
+        let out = LocalShader.stylize(&cloud_folder(256), &req(Style::Glass)).unwrap();
+        let src = place(&cloud_folder(256), 0.56);
+        // a pixel inside the (originally opaque mid-blue) folder body is no longer that flat blue
+        let (x, y) = (128 - 40, 128 + 10);
+        assert_eq!(src.get_pixel(x, y).0[3], 255);
+        let (o, g) = (src.get_pixel(x, y).0, out.get_pixel(x, y).0);
+        assert!(g[0] as i32 > o[0] as i32 + 40, "frosted body is lighter and milkier: {o:?} -> {g:?}");
+        // top-left edge of the symbol carries a near-white specular rim
+        let edge = (0..256u32).find(|&yy| src.get_pixel(128, yy).0[3] > 128).unwrap();
+        let rim = (edge..edge + 3).map(|yy| luma(out.get_pixel(128, yy))).fold(0.0, f32::max);
+        assert!(rim > 215.0, "specular rim luma {rim}");
     }
 
     #[test]
