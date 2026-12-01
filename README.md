@@ -20,6 +20,8 @@ Free and open source (MIT). Native Rust, no account, nothing leaves your PC.</p>
   artboard in one go.
 <p align="center"><img src="docs/screenshots/apps.png" width="860" alt="Glyph browsing Apps with the QuickLook inspector open on Google Chrome"></p>
 
+- **Optional AI engines.** Besides the offline shader, render styles with OpenAI Image Edit, Fal.ai
+  Flux or your own Local ComfyUI. Keys stay in Windows Credential Manager ([details](#ai-engines-optional)).
 - **Live Folders.** Design one folder icon on a Windows 11, Windows 10 or macOS folder base and paint
   every folder in the places you choose.
 - **Edit with Glyph.** Optional Explorer right-click entry (per user, no admin) and drag-and-drop from
