@@ -27,6 +27,15 @@ fn main() -> eframe::Result<()> {
     let minimized = args.iter().any(|a| a == "--minimized");
     let arg = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
 
+    if let Some(out) = arg("--export-icon") {
+        // packaging: the app icon (faceted sapphire G) as a multi-size .ico for the installer
+        attach_console();
+        let res = folderart::save_ico_sizes(&brand::app_icon(256), &[256, 64, 48, 32, 24, 16], std::path::Path::new(&out));
+        if let Err(e) = &res {
+            eprintln!("{e}");
+        }
+        std::process::exit(i32::from(res.is_err()));
+    }
     if args.iter().any(|a| a == "--mcp") {
         std::process::exit(bridge::mcp_main());
     }

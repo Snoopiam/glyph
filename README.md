@@ -47,8 +47,17 @@ modifier and Style strength. Action Codes always use the offline shader.
 
 ## Install
 
-Download `Glyph-v<version>-win64.zip` from [Releases](../../releases), check it against the `.sha256`
-file, unzip anywhere and run `glyph.exe`. Windows 10 or 11, x64.
+Windows 10 or 11, x64. From [Releases](../../releases):
+
+- **Installer (recommended):** `Glyph-v<version>-win64-setup.exe`. Installs for your user only into
+  `%LOCALAPPDATA%\Programs\Glyph`, no admin prompt. Adds a Start menu shortcut (desktop optional),
+  registers `glyph://` links, and by default puts Glyph on your `PATH` so `glyph-mcp.exe` can be
+  used by name in Claude Desktop / Cursor configs. Uninstall from Settings → Apps; it also removes
+  the `glyph://` handler and any "Edit with Glyph" menu entries (your icons and backups in
+  `%APPDATA%\Glyph` stay, so Restore keeps working).
+- **Portable:** `Glyph-v<version>-win64-portable.zip`. Unzip anywhere and run `glyph.exe`.
+
+Each file has a `.sha256` next to it to check the download.
 
 ## Connect Claude Desktop or Cursor (MCP)
 
@@ -66,7 +75,8 @@ from its own folder if Glyph isn't open.
 }
 ```
 
-**Cursor:** the same block in `.cursor/mcp.json` (or Settings → MCP → Add).
+**Cursor:** the same block in `.cursor/mcp.json` (or Settings → MCP → Add). With the installer's PATH
+option on, `"command": "glyph-mcp.exe"` is enough.
 
 Glyph → Settings → Preferences → *Connect Claude or Cursor* copies this with the right path filled in.
 Turn on **Developer / AI Action Codes** there to see each button's code and `glyph://` link on hover
@@ -134,9 +144,12 @@ to the bottom; `--minimized` starts minimized.
 
 ## Releases
 
-Pushing a tag like `v1.0.0` runs [`.github/workflows/release.yml`](.github/workflows/release.yml): it
-builds both programs for Windows x64, zips them with this README and the LICENSE into
-`Glyph-v1.0.0-win64.zip`, writes a `.sha256` checksum and publishes a GitHub release.
+Pushing a tag like `v0.1.1` runs [`.github/workflows/release.yml`](.github/workflows/release.yml): it
+tests and builds both programs for Windows x64, packs `Glyph-v0.1.1-win64-portable.zip`, compiles the
+Inno Setup installer [`installer/glyph.iss`](installer/glyph.iss) into `Glyph-v0.1.1-win64-setup.exe`,
+writes `.sha256` checksums and publishes a GitHub release. Running the workflow by hand builds the
+same files as artifacts without publishing. Locally: `glyph.exe --export-icon dist\glyph.ico`, then
+`iscc /DAppVersion=0.1.1 installer\glyph.iss`.
 
 ## License
 
