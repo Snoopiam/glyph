@@ -184,15 +184,26 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("segoe-sb".into(), std::sync::Arc::new(egui::FontData::from_owned(d)));
         bold.push("segoe-sb".to_string());
     }
+    let mut display = vec![];
+    if let Some(d) = load("segoeuib.ttf") {
+        fonts.font_data.insert("segoe-bold".into(), std::sync::Arc::new(egui::FontData::from_owned(d)));
+        display.push("segoe-bold".to_string());
+    }
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     let prop = fonts.families[&FontFamily::Proportional].clone();
-    bold.extend(prop);
+    bold.extend(prop.clone());
+    display.extend(bold.clone());
     fonts.families.insert(bold_family(), bold);
+    fonts.families.insert(FontFamily::Name("display".into()), display);
     ctx.set_fonts(fonts);
 }
 
 pub fn bold_family() -> FontFamily {
     FontFamily::Name("bold".into())
+}
+/// Segoe UI Bold, for the wordmark (the "bold" family is Semibold).
+pub fn display(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("display".into()))
 }
 pub fn bf(size: f32) -> FontId {
     FontId::new(size, bold_family())

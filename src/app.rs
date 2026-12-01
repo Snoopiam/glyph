@@ -132,6 +132,10 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, shot: Option<PathBuf>, startup: Option<crate::actions::Cmd>) -> App {
+        if shot.is_some() {
+            // check pictures start clean: no scroll offsets or open panels restored from a real session
+            cc.egui_ctx.memory_mut(|m| *m = egui::Memory::default());
+        }
         theme::install_fonts(&cc.egui_ctx);
         let mut store = if shot.is_some() { Store::default() } else { Store::load() };
         if shot.is_none() {
@@ -556,7 +560,7 @@ impl App {
                     if collapsed {
                         ui.add_space(9.0);
                     }
-                    crate::brand::monogram(ui, 28.0);
+                    crate::brand::mini_icon(ui, 28.0);
                     if !collapsed {
                         ui.add_space(4.0);
                         ui.vertical(|ui| {
@@ -667,14 +671,16 @@ impl App {
                 }
                 ui.horizontal_centered(|ui| {
                     // path bar: ‹  Glyph › Apps › Chrome
-                    let (back, back_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                    let can_back = self.page != Page::Overview;
-                    if back_resp.hovered() && can_back {
-                        ui.painter().rect_filled(back, p.rs(), p.card_hi);
-                    }
-                    ui.painter().text(back.center(), Align2::CENTER_CENTER, ph::CARET_LEFT, f(16.0), if can_back { p.text } else { p.faint });
-                    if back_resp.clicked() && can_back {
-                        self.page = Page::Overview;
+                    // back chevron only when there's somewhere to go back to
+                    if self.page != Page::Overview {
+                        let (back, back_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                        if back_resp.hovered() {
+                            ui.painter().rect_filled(back, p.rs(), p.card_hi);
+                        }
+                        ui.painter().text(back.center(), Align2::CENTER_CENTER, ph::CARET_LEFT, f(16.0), p.text);
+                        if back_resp.on_hover_text("Back to Overview").clicked() {
+                            self.page = Page::Overview;
+                        }
                     }
                     ui.add_space(4.0);
                     let (page_name, which) = match self.page {
@@ -1300,6 +1306,10 @@ pub fn logo(ui: &mut Ui, size: f32) {
 }
 
 impl eframe::App for App {
+    fn persist_egui_memory(&self) -> bool {
+        self.shot.is_none()
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         p().bg.to_normalized_gamma_f32()
     }

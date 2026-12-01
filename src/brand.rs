@@ -50,9 +50,10 @@ pub fn app_icon(n: u32) -> RgbaImage {
     let nf = n as f32;
     let px1 = 2.0 / nf; // one pixel in -1..1 units
     let mut out = RgbaImage::new(n, n);
-    let lsz = (nf * 0.6).round() as u32;
-    let logo = crate::iconedit::render_svg(LOGO_SVG, lsz).unwrap_or_else(|_| RgbaImage::new(lsz, lsz));
-    let off = (n - lsz) / 2;
+    // the G spans half of its 256 viewBox; draw it ~62% of the inner face (face = 86% of the tile)
+    let lsz = (nf * 1.07).round() as u32;
+    let logo = crate::iconedit::render_svg(bright_logo().as_bytes(), lsz).unwrap_or_else(|_| RgbaImage::new(lsz, lsz));
+    let off = (lsz as i64 - n as i64) / 2;
     let mix = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
     for (x, y, px) in out.enumerate_pixels_mut() {
         let (u, v) = ((x as f32 + 0.5) / nf * 2.0 - 1.0, (y as f32 + 0.5) / nf * 2.0 - 1.0);
@@ -78,8 +79,9 @@ pub fn app_icon(n: u32) -> RgbaImage {
         let g = (-(u * u + (v + 0.02) * (v + 0.02)) / 0.22).exp() * inner;
         c = mix(c, [10.0, 132.0, 255.0], g * 0.38);
         // the faceted G
-        if x >= off && y >= off && x < off + lsz && y < off + lsz {
-            let l = logo.get_pixel(x - off, y - off).0;
+        let (lx, ly) = (x as i64 + off, y as i64 + off);
+        if lx >= 0 && ly >= 0 && lx < lsz as i64 && ly < lsz as i64 {
+            let l = logo.get_pixel(lx as u32, ly as u32).0;
             c = mix(c, [l[0] as f32, l[1] as f32, l[2] as f32], l[3] as f32 / 255.0);
         }
         *px = image::Rgba([c[0] as u8, c[1] as u8, c[2] as u8, (cover * 255.0) as u8]);
@@ -99,19 +101,35 @@ pub fn app_icon_texture(ctx: &egui::Context) -> TextureHandle {
     t
 }
 
-/// Sidebar monogram: a bold, simplified G (outline only, no facet lines) in a sapphire squircle,
-/// legible at 28px.
-pub fn monogram(ui: &mut Ui, size: f32) -> egui::Response {
+/// The flagship render's crisper facet edges: brighter, slightly thicker cyan strokes.
+fn bright_logo() -> String {
+    String::from_utf8_lossy(LOGO_SVG).replace(r##"stroke="#93C5FD" stroke-width="1.5""##, r##"stroke="#CFFAFE" stroke-width="2.4""##)
+}
+
+/// Sidebar badge: a mini app icon, the sapphire G on an obsidian (#18181B) squircle with a 1px
+/// metallic edge. Rendered at the screen's pixel size so it stays crisp at 28pt.
+pub fn mini_icon(ui: &mut Ui, size: f32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let px = (size * ui.ctx().pixels_per_point() * 0.72).round() as u32;
+    let id = Id::new(("glyph_mini_g", px));
+    let tex = ui.ctx().data(|d| d.get_temp::<TextureHandle>(id)).or_else(|| {
+        // crop the viewBox to the G itself (64..192) so it fills the badge
+        let full = crate::iconedit::render_svg(bright_logo().as_bytes(), px * 2).ok()?;
+        let g = image::imageops::crop_imm(&full, px / 2, px / 2, px, px).to_image();
+        let t = ui.ctx().load_texture(format!("mini_g{px}"), egui::ColorImage::from_rgba_unmultiplied([px as usize, px as usize], g.as_raw()), egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
+        Some(t)
+    });
+    let rad = egui::CornerRadius::same((size * 0.28) as u8);
     let p = ui.painter();
-    let rad = egui::CornerRadius::same((size * 0.3) as u8);
-    p.rect_filled(r, rad, Color32::from_rgb(10, 132, 255));
-    // top sheen
-    p.rect_filled(egui::Rect::from_min_max(r.min, pos2(r.max.x, r.center().y)), egui::CornerRadius { nw: rad.nw, ne: rad.ne, sw: 0, se: 0 }, Color32::from_white_alpha(28));
-    let inner = r.shrink(size * 0.16);
-    let k = inner.width() / 256.0;
-    let at = |(x, y): (f32, f32)| -> Pos2 { pos2(inner.left() + x * k, inner.top() + y * k) };
-    p.add(Shape::line(OUTLINE.iter().map(|q| at(*q)).collect(), Stroke::new((24.0 * k).max(2.0), Color32::WHITE)));
+    p.rect_filled(r, rad, Color32::from_rgb(0x18, 0x18, 0x1B));
+    // soft sapphire glow + metallic hairline (lighter on top)
+    p.circle_filled(r.center(), size * 0.34, Color32::from_rgba_premultiplied(4, 40, 80, 80));
+    p.rect_stroke(r, rad, Stroke::new(1.0_f32, Color32::from_rgb(0x4A, 0x4A, 0x52)), egui::StrokeKind::Inside);
+    p.line_segment([pos2(r.left() + size * 0.28, r.top() + 0.5), pos2(r.right() - size * 0.28, r.top() + 0.5)], Stroke::new(1.0_f32, Color32::from_rgb(0x8A, 0x8C, 0x96)));
+    if let Some(t) = tex {
+        p.image(t.id(), egui::Rect::from_center_size(r.center(), vec2(size * 0.72, size * 0.72)), egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    }
     resp
 }
 

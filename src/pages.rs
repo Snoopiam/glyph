@@ -138,7 +138,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(((left.height() - 118.0) / 2.0).max(0.0)); // title block (~118pt) on the banner's midline
-                ui.label(btxt(&self.store.personal.name, 36.0, p.text).extra_letter_spacing(-36.0 * 0.03));
+                ui.label(egui::RichText::new(&self.store.personal.name).font(theme::display(36.0)).color(p.text).extra_letter_spacing(-36.0 * 0.03));
                 ui.label(txt("Icon Studio & Customizer for Windows", 15.0, p.sub));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {

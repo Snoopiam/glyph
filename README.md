@@ -5,7 +5,7 @@
 <p align="center">Restyle every icon on your PC: file types, This PC and Recycle Bin, special folders, apps, whole folder trees.<br>
 Free and open source (MIT). Native Rust, no account, nothing leaves your PC.</p>
 
-<p align="center"><img src="docs/screenshots/apps.png" width="860" alt="Glyph browsing Apps with the QuickLook inspector open on Google Chrome"></p>
+<p align="center"><img src="docs/screenshots/overview.png" width="860" alt="Glyph's Overview: the sapphire G app icon, restore point, stats, jump-in cards and health"></p>
 
 ## Highlights
 
@@ -18,6 +18,8 @@ Free and open source (MIT). Native Rust, no account, nothing leaves your PC.</p>
   and restyle them together: Glassmorphism, Gradient & Mesh, Skeuomorphism, Neumorphism, Line / Glyph,
   plus padding, squircle mask, background removal, drop shadow and accent tint. Export one `.ico` per
   artboard in one go.
+<p align="center"><img src="docs/screenshots/apps.png" width="860" alt="Glyph browsing Apps with the QuickLook inspector open on Google Chrome"></p>
+
 - **Live Folders.** Design one folder icon and paint every folder in the places you choose.
 - **Profiles, Icon Guard, Troubleshoot.** Save whole looks, notice when Windows undoes your icons,
   refresh the icon cache, repair shortcuts.
