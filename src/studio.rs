@@ -398,6 +398,11 @@ pub fn list_assets(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Copy a picture into the assets folder, never overwriting an existing file.
+/// The 64px / 16px labels under each artboard's previews only fit from 85% zoom up.
+pub fn show_size_labels(zoom: f32) -> bool {
+    zoom >= 0.85
+}
+
 /// Picture files Glyph can open, split from everything else (count of skipped files).
 pub fn droppable(files: &[PathBuf]) -> (Vec<PathBuf>, usize) {
     const EXTS: [&str; 8] = ["png", "ico", "svg", "jpg", "jpeg", "webp", "bmp", "gif"];
@@ -838,7 +843,10 @@ impl App {
                 if let Some(t) = b.tex.get(2 + k) {
                     painter.image(t.id(), Rect::from_center_size(tr.center(), vec2(s, s)), UV, Color32::WHITE);
                 }
-                painter.text(pos2(tr.center().x, y + 92.0), Align2::CENTER_CENTER, format!("{s:.0}px"), f(11.0), p.faint);
+                // zoomed out, neighbouring artboards' previews crowd together: drop the size labels
+                if show_size_labels(st.zoom) {
+                    painter.text(pos2(tr.center().x, y + 92.0), Align2::CENTER_CENTER, format!("{s:.0}px"), f(11.0), p.faint);
+                }
                 x += tile + 14.0;
             }
             // close button on hover
@@ -1413,5 +1421,11 @@ mod tests {
         assert_eq!(s.boards.len(), 2, "each dropped picture opens as an artboard");
         assert_eq!(list_assets(&dir).len(), 2, "listed under Imported");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn size_labels_hide_when_zoomed_out() {
+        assert!(!show_size_labels(0.61) && !show_size_labels(0.84));
+        assert!(show_size_labels(0.85) && show_size_labels(1.0));
     }
 }

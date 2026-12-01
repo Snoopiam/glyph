@@ -42,8 +42,9 @@ fn main() -> eframe::Result<()> {
         }
         std::process::exit(0);
     }
-    // glyph:// links: hand to the running app, or start it with the link queued
-    let link = arg("--uri").map(|u| actions::Cmd::parse(&u));
+    // glyph:// links and Explorer's "Edit with Glyph": hand to the running app, or start it
+    // with the command queued
+    let link = arg("--uri").map(|u| actions::Cmd::parse(&u)).or_else(|| arg("--edit").map(|p| Ok(actions::Cmd::new("editor.load").with("path", p))));
     let startup = match link {
         Some(Ok(cmd)) => match bridge::call(&cmd) {
             Ok(_) => std::process::exit(0),

@@ -9,12 +9,101 @@ pub enum Layer {
     Image(String),
 }
 
+/// The base folder shape the design is drawn on.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FolderBase {
+    #[default]
+    Win11,
+    Win10,
+    MacOS,
+}
+
+impl FolderBase {
+    pub const ALL: [FolderBase; 3] = [FolderBase::Win11, FolderBase::Win10, FolderBase::MacOS];
+    pub fn name(self) -> &'static str {
+        match self {
+            FolderBase::Win11 => "Windows 11 Folder",
+            FolderBase::Win10 => "Windows 10 Folder",
+            FolderBase::MacOS => "macOS Folder",
+        }
+    }
+    pub fn code(self) -> &'static str {
+        match self {
+            FolderBase::Win11 => "win11",
+            FolderBase::Win10 => "win10",
+            FolderBase::MacOS => "macos",
+        }
+    }
+    pub fn from_code(s: &str) -> Option<FolderBase> {
+        FolderBase::ALL.into_iter().find(|b| b.code() == s.to_lowercase())
+    }
+}
+
+/// Geometry of one base: back, tab, paper and front boxes (unit coords) and corner radii.
+struct Shape {
+    back: (f32, f32, f32, f32),
+    tab: (f32, f32, f32, f32),
+    paper: (f32, f32, f32, f32),
+    front: (f32, f32, f32, f32),
+    r: f32,
+    tab_r: f32,
+    /// top-to-bottom light on the front flap (start, drop)
+    light: (f32, f32),
+    flap_shadow: f32,
+    /// engraved highlight along the top of the flap (macOS)
+    lip: f32,
+}
+
+fn shape(b: FolderBase) -> Shape {
+    match b {
+        // rounded, soft-shadowed Fluent folder
+        FolderBase::Win11 => Shape {
+            back: (0.06, 0.14, 0.94, 0.86),
+            tab: (0.06, 0.10, 0.44, 0.30),
+            paper: (0.13, 0.22, 0.87, 0.70),
+            front: (0.06, 0.34, 0.94, 0.88),
+            r: 0.06,
+            tab_r: 0.04,
+            light: (1.04, 0.1),
+            flap_shadow: 0.18,
+            lip: 0.0,
+        },
+        // flat, square-cornered folder with a low tab and a tall flap
+        FolderBase::Win10 => Shape {
+            back: (0.04, 0.16, 0.96, 0.86),
+            tab: (0.04, 0.11, 0.38, 0.24),
+            paper: (0.10, 0.20, 0.90, 0.62),
+            front: (0.04, 0.29, 0.96, 0.86),
+            r: 0.012,
+            tab_r: 0.01,
+            light: (1.0, 0.0),
+            flap_shadow: 0.08,
+            lip: 0.0,
+        },
+        // generous radius, short wide flap with a bright engraved lip
+        FolderBase::MacOS => Shape {
+            back: (0.05, 0.19, 0.95, 0.84),
+            tab: (0.05, 0.14, 0.40, 0.30),
+            paper: (0.11, 0.24, 0.89, 0.62),
+            front: (0.05, 0.31, 0.95, 0.84),
+            r: 0.075,
+            tab_r: 0.05,
+            light: (1.08, 0.16),
+            flap_shadow: 0.12,
+            lip: 0.45,
+        },
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Design {
     pub back: Layer,
     pub front: Layer,
     pub paper: bool,
     pub emblem: Option<String>,
+    /// older saved designs have no base: they keep the Windows 11 shape
+    #[serde(default)]
+    pub base: FolderBase,
 }
 
 pub const PRESETS: [([u8; 3], [u8; 3]); 10] = [
@@ -32,7 +121,7 @@ pub const PRESETS: [([u8; 3], [u8; 3]); 10] = [
 
 impl Default for Design {
     fn default() -> Self {
-        Design { back: Layer::Color(PRESETS[0].0), front: Layer::Color(PRESETS[0].1), paper: true, emblem: None }
+        Design { back: Layer::Color(PRESETS[0].0), front: Layer::Color(PRESETS[0].1), paper: true, emblem: None, base: FolderBase::Win11 }
     }
 }
 
@@ -87,10 +176,8 @@ pub fn render(d: &Design, n: u32) -> RgbaImage {
     let shade = |c: [u8; 4], k: f32| [(c[0] as f32 * k) as u8, (c[1] as f32 * k) as u8, (c[2] as f32 * k) as u8, c[3]];
     let nf = n as f32;
     let mut img = RgbaImage::new(n, n);
-    let back_box = (0.06, 0.14, 0.94, 0.86);
-    let tab_box = (0.06, 0.10, 0.44, 0.30);
-    let paper_box = (0.13, 0.22, 0.87, 0.70);
-    let front_box = (0.06, 0.34, 0.94, 0.88);
+    let sh = shape(d.base);
+    let (back_box, tab_box, paper_box, front_box) = (sh.back, sh.tab, sh.paper, sh.front);
     for py in 0..n {
         for px in 0..n {
             let (x, y) = ((px as f32 + 0.5) / nf, (py as f32 + 0.5) / nf);
@@ -99,21 +186,27 @@ pub fn render(d: &Design, n: u32) -> RgbaImage {
             let uv = |b: (f32, f32, f32, f32)| ((x - b.0) / (b.2 - b.0), (y - b.1) / (b.3 - b.1));
             let (u, v) = uv(back_box);
             let bc = back.at(u, v);
-            over(&mut acc, shade(bc, 0.92), cov(sd_rrect(x, y, tab_box, 0.04)));
-            over(&mut acc, bc, cov(sd_rrect(x, y, back_box, 0.06)));
+            over(&mut acc, shade(bc, 0.92), cov(sd_rrect(x, y, tab_box, sh.tab_r)));
+            over(&mut acc, bc, cov(sd_rrect(x, y, back_box, sh.r)));
             if d.paper {
                 let pc = [246, 246, 252, 255];
                 over(&mut acc, pc, cov(sd_rrect(x, y, paper_box, 0.025)));
             }
             // soft shadow of the front flap
-            let sh = sd_rrect(x, y - 0.012, front_box, 0.06);
-            over(&mut acc, [0, 0, 0, 255], (0.5 - sh * 18.0).clamp(0.0, 1.0) * 0.18);
+            let fs = sd_rrect(x, y - 0.012, front_box, sh.r);
+            over(&mut acc, [0, 0, 0, 255], (0.5 - fs * 18.0).clamp(0.0, 1.0) * sh.flap_shadow);
             let (u, v) = uv(front_box);
             let fc = front.at(u, v);
             // gentle top-to-bottom light on the flap
-            let k = 1.04 - 0.1 * v.clamp(0.0, 1.0);
+            let k = sh.light.0 - sh.light.1 * v.clamp(0.0, 1.0);
             let fc = [(fc[0] as f32 * k).min(255.0) as u8, (fc[1] as f32 * k).min(255.0) as u8, (fc[2] as f32 * k).min(255.0) as u8, fc[3]];
-            over(&mut acc, fc, cov(sd_rrect(x, y, front_box, 0.06)));
+            let fd = sd_rrect(x, y, front_box, sh.r);
+            over(&mut acc, fc, cov(fd));
+            if sh.lip > 0.0 {
+                // thin bright lip just under the flap's top edge
+                let lip = (1.0 - ((y - front_box.1) * nf - 1.5).abs() / 1.0).clamp(0.0, 1.0) * cov(fd);
+                over(&mut acc, [255, 255, 255, 255], lip * sh.lip);
+            }
             if let Some(e) = &emblem {
                 let eb = (0.36, 0.44, 0.64, 0.80);
                 if x >= eb.0 && x < eb.2 && y >= eb.1 && y < eb.3 {
@@ -192,5 +285,26 @@ mod tests {
         let im = super::render(&super::Design::default(), 64);
         assert_eq!(im.get_pixel(0, 0).0[3], 0);
         assert_eq!(im.get_pixel(32, 50).0[3], 255);
+    }
+
+    #[test]
+    fn folder_styles_draw_distinct_shapes_and_files() {
+        use super::*;
+        let mut seen = std::collections::HashSet::new();
+        let mut imgs = Vec::new();
+        for b in FolderBase::ALL {
+            let d = Design { base: b, ..Default::default() };
+            assert!(seen.insert(design_hash(&d)), "{b:?} gets its own icon file");
+            assert_eq!(FolderBase::from_code(b.code()), Some(b));
+            let im = render(&d, 128);
+            assert_eq!(im.get_pixel(0, 0).0[3], 0);
+            assert_eq!(im.get_pixel(64, 100).0[3], 255, "{b:?} has a solid front flap");
+            imgs.push(im);
+        }
+        let differ = |a: &RgbaImage, b: &RgbaImage| a.pixels().zip(b.pixels()).filter(|(p, q)| p.0[3].abs_diff(q.0[3]) > 64).count();
+        assert!(differ(&imgs[0], &imgs[1]) > 100 && differ(&imgs[0], &imgs[2]) > 100 && differ(&imgs[1], &imgs[2]) > 100);
+        // designs saved before Folder Styles existed load as Windows 11
+        let old = r#"{"back":{"Color":[10,96,214]},"front":{"Color":[56,152,255]},"paper":true,"emblem":null}"#;
+        assert_eq!(serde_json::from_str::<Design>(old).unwrap().base, FolderBase::Win11);
     }
 }

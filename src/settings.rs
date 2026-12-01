@@ -41,6 +41,7 @@ impl App {
 
     fn tab_prefs(&mut self, ui: &mut Ui) {
         let mut dirty = false;
+        let mut ctx_err: Option<String> = None;
         section(ui, ph::PALETTE, "Appearance");
         card(ui, |ui| {
             let s = &mut self.store.settings;
@@ -86,11 +87,25 @@ impl App {
             row(ui, "Confirm before reset", "Ask before putting icons back.", |ui| {
                 dirty |= toggle(ui, &mut s.confirm_reset).changed();
             });
+            let mut ctx_changed = false;
+            row(ui, "Context Menu", "Show 'Edit with Glyph' in Windows Explorer context menu.", |ui| {
+                ctx_changed = toggle(ui, &mut s.context_menu).changed();
+            });
+            if ctx_changed {
+                if let Err(e) = winsys::register_context_menu(s.context_menu) {
+                    s.context_menu = winsys::context_menu_registered();
+                    ctx_err = Some(e);
+                }
+                dirty = true;
+            }
             if startup_changed {
                 winsys::set_launch_on_startup(s.launch_startup, s.launch_tray);
                 dirty = true;
             }
         });
+        if let Some(e) = ctx_err {
+            self.toast(format!("Couldn't change the Explorer menu: {e}"), true);
+        }
         self.ai_section(ui, &mut dirty);
         if dirty {
             self.store.save();
@@ -330,6 +345,14 @@ impl App {
         section(ui, ph::PALETTE, "Design");
         card(ui, |ui| {
             let d = &mut self.store.live.design;
+            row(ui, "Folder Styles", "Choose the base folder style used for generated icons.", |ui| {
+                let names: Vec<&str> = folderart::FolderBase::ALL.iter().map(|b| b.name()).collect();
+                let cur = folderart::FolderBase::ALL.iter().position(|b| *b == d.base).unwrap_or(0);
+                if let Some(i) = theme::select(ui, "folder_base", cur, &names, 190.0) {
+                    d.base = folderart::FolderBase::ALL[i];
+                    dirty = true;
+                }
+            });
             row(ui, "Folder color", "Pick a ready-made pair.", |ui| {
                 for (b, fr) in PRESETS.iter().rev() {
                     let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());

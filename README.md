@@ -20,7 +20,10 @@ Free and open source (MIT). Native Rust, no account, nothing leaves your PC.</p>
   artboard in one go.
 <p align="center"><img src="docs/screenshots/apps.png" width="860" alt="Glyph browsing Apps with the QuickLook inspector open on Google Chrome"></p>
 
-- **Live Folders.** Design one folder icon and paint every folder in the places you choose.
+- **Live Folders.** Design one folder icon on a Windows 11, Windows 10 or macOS folder base and paint
+  every folder in the places you choose.
+- **Edit with Glyph.** Optional Explorer right-click entry (per user, no admin) and drag-and-drop from
+  Explorer open any picture, file or folder straight in the Icon Editor.
 - **Profiles, Icon Guard, Troubleshoot.** Save whole looks, notice when Windows undoes your icons,
   refresh the icon cache, repair shortcuts.
 - **Safe by design.** Changes are per-user (HKCU, your folders, your shortcuts) and every change keeps a
@@ -90,7 +93,7 @@ editor_stylize {"style":"glass","scope":"selected"}  MCP
 | `editor.preview` | `size` 16–512 · `artboard` | |
 | `editor.export` | ★`format` ico/png · ★`path` (folder when `scope` is selected/all) · `scope` | ✓ |
 | `editor.apply` | ★`id` · `artboard` | ✓ |
-| `folder.live_set` | `enabled` · `preset` 0–9 | ✓ |
+| `folder.live_set` | `enabled` · `preset` 0–9 · `base` win11/win10/macos | ✓ |
 | `profile.apply` | ★`name` | ✓ |
 | `profile.save` | ★`name` | |
 | `settings.theme` | ★`value` light/dark/system | |

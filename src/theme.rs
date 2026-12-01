@@ -436,3 +436,30 @@ pub fn page_title(ui: &mut Ui, icon: &str, title: &str, subtitle: &str) {
         ui.label(txt(subtitle, 14.5, p.sub));
     }
 }
+
+/// Dropdown on the Obsidian surface: the open list marks the active option with a Sapphire bar on
+/// its left edge (not egui's default highlight). Returns the newly picked index.
+pub fn select(ui: &mut Ui, id: &str, current: usize, options: &[&str], width: f32) -> Option<usize> {
+    let p = p();
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(id).width(width).selected_text(txt(options.get(current).copied().unwrap_or(""), 13.5, p.text)).show_ui(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (i, name) in options.iter().enumerate() {
+            let (r, resp) = ui.allocate_exact_size(vec2(width.max(ui.available_width()), 32.0), Sense::click());
+            let on = i == current;
+            let painter = ui.painter();
+            if on {
+                painter.rect_filled(r, p.rs(), p.accent_soft);
+                let bar = egui::Rect::from_min_size(r.min + vec2(0.0, 7.0), vec2(3.0, r.height() - 14.0));
+                painter.rect_filled(bar, CornerRadius::same(2), p.accent);
+            } else if resp.hovered() {
+                painter.rect_filled(r, p.rs(), p.card_hi);
+            }
+            painter.text(r.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, *name, f(13.5), if on { p.text } else { p.sub });
+            if resp.clicked() && !on {
+                picked = Some(i);
+            }
+        }
+    });
+    picked
+}

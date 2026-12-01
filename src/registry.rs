@@ -108,8 +108,12 @@ pub const ACTIONS: &[Def] = &[
     // live folders, profiles, misc
     Def {
         code: "folder.live_set",
-        title: "Set Live Folders: turn on/off and/or pick a colour preset",
-        args: &[("enabled", "Paint folders (true) or put them back (false)", false, Kind::Bool), ("preset", "Colour preset 0 to 9", false, Kind::Num(0.0, 9.0))],
+        title: "Set Live Folders: turn on/off, pick a colour preset and/or a folder style",
+        args: &[
+            ("enabled", "Paint folders (true) or put them back (false)", false, Kind::Bool),
+            ("preset", "Colour preset 0 to 9", false, Kind::Num(0.0, 9.0)),
+            ("base", "Folder style the icon is drawn on", false, Kind::Choice(&["win11", "win10", "macos"])),
+        ],
         mutating: true,
     },
     Def { code: "profile.apply", title: "Switch to a saved profile", args: &[("name", "Profile name", true, Kind::Text)], mutating: true },

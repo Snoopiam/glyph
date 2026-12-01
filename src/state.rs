@@ -48,6 +48,8 @@ pub struct Settings {
     /// glyph:// handler registered once on first launch (the Settings button can remove it).
     pub uri_setup: bool,
     pub ai_autoapprove: bool,
+    /// "Edit with Glyph" in Explorer's right-click menu (mirrors the registry, synced at start).
+    pub context_menu: bool,
 }
 
 impl Default for Settings {
@@ -68,6 +70,7 @@ impl Default for Settings {
             show_codes: false,
             uri_setup: false,
             ai_autoapprove: false,
+            context_menu: false,
         }
     }
 }

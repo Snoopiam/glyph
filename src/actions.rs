@@ -305,7 +305,7 @@ impl App {
                     loaded.push(id.to_string());
                 }
                 for path in c.get("path").unwrap_or("").split('|').map(str::trim).filter(|s| !s.is_empty()) {
-                    let img = iconedit::load_picture(path).map_err(|e| format!("{path}: {e}"))?;
+                    let img = load_path(path)?;
                     let name = std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy().to_string();
                     self.studio.set_source(img, name, None);
                     loaded.push(path.to_string());
@@ -464,16 +464,22 @@ impl App {
             "folder.live_set" => {
                 let enabled = c.get("enabled").map(|_| c.flag("enabled"));
                 let preset = c.num("preset").transpose()?.map(|p| p as usize);
-                if enabled.is_none() && preset.is_none() {
-                    return Err("Give `enabled` (true/false) and/or `preset` (0 to 9)".into());
+                let base = c.get("base").map(|b| crate::folderart::FolderBase::from_code(b).ok_or("base must be win11, win10 or macos")).transpose()?;
+                if enabled.is_none() && preset.is_none() && base.is_none() {
+                    return Err("Give `enabled` (true/false), `preset` (0 to 9) and/or `base` (win11/win10/macos)".into());
                 }
                 let colors = preset.map(|i| crate::folderart::PRESETS.get(i).copied().ok_or("preset must be 0 to 9")).transpose()?;
                 if dry {
-                    return preview(json!({"enabled": enabled.unwrap_or(self.store.live.enabled), "preset": preset, "paint_folders_in": self.store.live.places, "put_back": if enabled == Some(false) { self.store.live.painted.len() } else { 0 }}));
+                    return preview(json!({"enabled": enabled.unwrap_or(self.store.live.enabled), "preset": preset, "base": base.map(|b| b.code()), "paint_folders_in": self.store.live.places, "put_back": if enabled == Some(false) { self.store.live.painted.len() } else { 0 }}));
                 }
                 if let Some((b, f)) = colors {
                     self.store.live.design.back = crate::folderart::Layer::Color(b);
                     self.store.live.design.front = crate::folderart::Layer::Color(f);
+                }
+                if let Some(b) = base {
+                    self.store.live.design.base = b;
+                }
+                if colors.is_some() || base.is_some() {
                     self.store.save();
                 }
                 match enabled {
@@ -536,3 +542,18 @@ impl App {
     }
 }
 
+/// A picture file as itself; any other file or folder (an .exe, a document, a folder from
+/// Explorer's "Edit with Glyph") as the icon Windows shows for it.
+fn load_path(path: &str) -> Result<image::RgbaImage, String> {
+    let p = std::path::Path::new(path);
+    let (ok, _) = crate::studio::droppable(&[p.to_path_buf()]);
+    if !ok.is_empty() {
+        return iconedit::load_picture(path).map_err(|e| format!("{path}: {e}"));
+    }
+    if !p.exists() {
+        return Err(format!("{path}: no such file or folder"));
+    }
+    let r = crate::winsys::load_icon_large(&crate::winsys::Src::Path(path.to_string())).ok_or(format!("{path}: Windows has no icon for it"))?;
+    let img = image::RgbaImage::from_raw(r.w as u32, r.h as u32, r.px).ok_or("bad icon bitmap")?;
+    Ok(image::imageops::resize(&img, iconedit::WORK, iconedit::WORK, image::imageops::FilterType::Lanczos3))
+}

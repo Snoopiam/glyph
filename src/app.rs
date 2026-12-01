@@ -141,6 +141,7 @@ impl App {
         let mut store = if shot.is_some() { Store::default() } else { Store::load() };
         if shot.is_none() {
             store.settings.launch_startup = winsys::launch_on_startup();
+            store.settings.context_menu = winsys::context_menu_registered();
             if !store.settings.uri_setup {
                 winsys::register_uri(true);
                 store.settings.uri_setup = true;

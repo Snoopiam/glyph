@@ -620,6 +620,42 @@ pub fn register_uri(on: bool) {
     }
 }
 
+/// Explorer right-click entries, per user (HKCU, no admin): folders and every file type.
+const CTX_KEYS: [&str; 2] = [r"Directory\shell\Glyph", r"*\shell\Glyph"];
+
+pub fn context_menu_registered() -> bool {
+    context_menu_at(r"Software\Classes")
+}
+
+/// Show or remove "Edit with Glyph" in Explorer's context menu for folders and files.
+pub fn register_context_menu(on: bool) -> Result<(), String> {
+    set_context_menu_at(r"Software\Classes", on, &std::env::current_exe().map_err(|e| e.to_string())?)
+}
+
+fn context_menu_at(base: &str) -> bool {
+    CTX_KEYS.iter().all(|k| root(false).open_subkey(format!(r"{base}\{k}\command")).is_ok())
+}
+
+fn set_context_menu_at(base: &str, on: bool, exe: &Path) -> Result<(), String> {
+    let r = root(false);
+    for k in CTX_KEYS {
+        let key = format!(r"{base}\{k}");
+        if !on {
+            match r.delete_subkey_all(&key) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(err(e)),
+                _ => {}
+            }
+            continue;
+        }
+        let (menu, _) = r.create_subkey(&key).map_err(err)?;
+        menu.set_value("", &"Edit with Glyph").map_err(err)?;
+        menu.set_value("Icon", &format!("\"{}\",0", exe.display())).map_err(err)?;
+        let (cmd, _) = r.create_subkey(format!(r"{key}\command")).map_err(err)?;
+        cmd.set_value("", &format!("\"{}\" --edit \"%1\"", exe.display())).map_err(err)?;
+    }
+    Ok(())
+}
+
 /// Relaunch Glyph elevated (UAC prompt). True if the new process started; false if the user
 /// declined the prompt, so the caller keeps this window open.
 pub fn restart_as_admin() -> bool {
@@ -785,5 +821,27 @@ mod tests {
         set_attrs(&folder, FILE_ATTRIBUTE_NORMAL.0);
         std::fs::remove_dir_all(&root).unwrap();
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn context_menu_registers_and_unregisters_cleanly() {
+        // a scratch branch under HKCU stands in for Software\Classes, so the real menu is untouched
+        let base = format!(r"Software\GlyphCtxTest{}", std::process::id());
+        let exe = std::path::Path::new(r"C:\Tools\Glyph\glyph.exe");
+        assert!(!context_menu_at(&base));
+        set_context_menu_at(&base, true, exe).unwrap();
+        assert!(context_menu_at(&base));
+        let r = root(false);
+        for k in CTX_KEYS {
+            let menu = r.open_subkey(format!(r"{base}\{k}")).unwrap();
+            assert_eq!(menu.get_value::<String, _>("").unwrap(), "Edit with Glyph");
+            let cmd: String = r.open_subkey(format!(r"{base}\{k}\command")).unwrap().get_value("").unwrap();
+            assert_eq!(cmd, r#""C:\Tools\Glyph\glyph.exe" --edit "%1""#);
+        }
+        set_context_menu_at(&base, true, exe).unwrap(); // idempotent
+        set_context_menu_at(&base, false, exe).unwrap();
+        assert!(!context_menu_at(&base));
+        set_context_menu_at(&base, false, exe).unwrap(); // removing twice is fine
+        let _ = r.delete_subkey_all(&base);
     }
 }
