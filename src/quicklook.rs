@@ -47,7 +47,7 @@ impl QuickLook {
             return;
         }
         // shortcut: runs on the UI thread (~tens of ms at 256px); move to a worker if a slow AI provider is plugged in here
-        let req = StyleRequest { style: s, strength: 0.8, accent, prompt: String::new(), seed: 1 };
+        let req = StyleRequest { style: s, strength: 0.8, accent, prompt: String::new(), seed: 1, mono: false };
         self.styled = self.base.as_ref().and_then(|b| LocalShader.stylize(b, &req).ok()).map(|i| square(&i, 256));
         self.style = self.styled.is_some().then_some(s);
     }
@@ -161,7 +161,7 @@ impl App {
             }
             None => it.src.clone(),
         };
-        self.ql.subject(format!("{}|{icon:?}", it.id), || winsys::load_icon_large(&src).map(|r| iconedit::from_rgba(r.w, r.h, r.px)));
+        self.ql.subject(format!("{}|{icon:?}", it.id), || winsys::load_icon_large(&src).and_then(|r| iconedit::from_rgba(r.w, r.h, r.px).ok()));
         let custom = self.store.changes.contains_key(&it.id);
         let sub = format!("{}{}", if custom { "Custom icon" } else { "Windows default" }, if it.admin { "  ·  needs admin" } else { "" });
         let id_arg = crate::actions::Cmd { code: String::new(), args: [("id".to_string(), it.id.clone())].into() }.text();
@@ -170,15 +170,12 @@ impl App {
         match self.ql_body(ui, &it.name, &sub, true, btns, &codes) {
             Some(0) => match self.ql.styled().cloned() {
                 Some(img) => {
-                    let path = std::env::temp_dir().join(format!("glyph-ql-{}.ico", crate::state::now()));
+                    // staged, not temp: it may wait in the pending queue; Glyph copies it when applying
+                    // and sweeps it once applied or discarded
+                    let path =
+                        crate::state::staged_dir().join(format!("glyph-ql-{}-{}.ico", crate::state::now(), crate::folderart::design_hash(&crate::folderart::Design { emblem: Some(it.id.clone()), ..Default::default() })));
                     match iconedit::export_ico(&img, &path) {
-                        Ok(()) => {
-                            let mut c = crate::actions::Cmd::new("icon.apply");
-                            c.args.insert("id".into(), it.id.clone());
-                            c.args.insert("icon".into(), path.display().to_string());
-                            self.exec_ui(&c.text(), &ui.ctx().clone());
-                            let _ = std::fs::remove_file(&path);
-                        }
+                        Ok(()) => self.set_icon(&it.id, format!("{},0", path.display())),
                         Err(e) => self.toast(format!("Couldn't save the styled icon: {e}"), true),
                     }
                 }
@@ -226,7 +223,7 @@ impl App {
         let cover = pr.icons.values().next().cloned();
         self.ql.subject(format!("prof|{}|{}|{cover:?}", pr.name, pr.icons.len()), || {
             let (fp, fi) = winsys::split_loc(cover.as_deref()?);
-            winsys::load_icon_large(&Src::File(fp, fi)).map(|r| iconedit::from_rgba(r.w, r.h, r.px))
+            winsys::load_icon_large(&Src::File(fp, fi)).and_then(|r| iconedit::from_rgba(r.w, r.h, r.px).ok())
         });
         let is_active = active == Some(i);
         let sub = format!("{} icons{}", pr.icons.len(), if is_active { "  ·  active" } else { "" });
@@ -266,69 +263,84 @@ impl App {
     /// Shared inspector layout. Returns the index of the clicked button.
     fn ql_body(&mut self, ui: &mut Ui, title: &str, sub: &str, chips: bool, btns: [(&str, &str, bool); 3], codes: &[String; 3]) -> Option<usize> {
         let p = p();
-        let ctx = ui.ctx().clone();
-        let r = self.ql_preview(ui);
-        let tex = self.ql.textures(&ctx).to_vec();
-        match tex.first() {
-            Some(t) => {
-                let ir = Rect::from_center_size(r.center(), vec2(150.0, 150.0));
-                ui.painter().image(t.id(), ir, crate::pages::UV, Color32::WHITE);
-            }
-            None => {
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, ph::IMAGE_BROKEN, f(36.0), Color32::from_white_alpha(120));
-            }
-        }
-        if let Some(s) = self.ql.styled().map(|_| self.ql.style.unwrap()) {
-            let g = ui.painter().layout_no_wrap(format!("{}  {} preview", ph::EYE, s.name()), theme::bf(11.5), Color32::WHITE);
-            let pr = Rect::from_min_size(r.min + vec2(10.0, 10.0), g.size() + vec2(16.0, 8.0));
-            ui.painter().rect_filled(pr, CornerRadius::same(8), Color32::from_black_alpha(140));
-            ui.painter().galley(pr.min + vec2(8.0, 4.0), g, Color32::WHITE);
-        }
-        ui.add_space(12.0);
-        ui.label(btxt(crate::pages::elide(title, 30), 16.0, p.text));
-        ui.label(txt(sub, 12.5, p.sub));
-        ui.add_space(12.0);
-        // size strip: each tile shows the real downscaled bitmap Windows would use
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            for (k, (boxw, draw)) in [(76.0, 60.0), (54.0, 40.0), (42.0, 32.0), (34.0, 16.0)].into_iter().enumerate() {
-                ui.vertical(|ui| {
-                    let (br, _) = ui.allocate_exact_size(vec2(boxw, 76.0), Sense::hover());
-                    let tile = Rect::from_min_size(pos2(br.left(), br.bottom() - boxw), vec2(boxw, boxw));
-                    ui.painter().rect(tile, p.rs(), p.card, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
-                    if let Some(t) = tex.get(k) {
-                        ui.painter().image(t.id(), Rect::from_center_size(tile.center(), vec2(draw, draw)), crate::pages::UV, Color32::WHITE);
+        // a fixed footer for the action buttons and a scrolling body above it, so on short windows
+        // (640-700px) the buttons never sit on top of the size strip or the Quick Style chips
+        let full = ui.available_rect_before_wrap();
+        let foot = Rect::from_min_max(pos2(full.left(), (full.bottom() - 88.0).max(full.top())), full.max);
+        let body = Rect::from_min_max(full.min, pos2(full.right(), (foot.top() - 8.0).max(full.top())));
+        ui.allocate_rect(full, Sense::hover());
+        ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+            egui::ScrollArea::vertical().id_salt("ql_body").auto_shrink([false, false]).show(ui, |ui| {
+                let ctx = ui.ctx().clone();
+                let r = self.ql_preview(ui);
+                let tex = self.ql.textures(&ctx).to_vec();
+                match tex.first() {
+                    Some(t) => {
+                        let ir = Rect::from_center_size(r.center(), vec2(150.0, 150.0));
+                        ui.painter().image(t.id(), ir, crate::pages::UV, Color32::WHITE);
                     }
-                    ui.allocate_ui_with_layout(vec2(boxw, 16.0), egui::Layout::top_down(egui::Align::Center), |ui| {
-                        ui.label(txt(format!("{}px", SIZES[k]), 11.5, p.sub));
-                    });
-                });
-            }
-        });
-        if chips {
-            ui.add_space(14.0);
-            ui.label(txt("QUICK STYLE  ·  preview", 11.0, p.faint));
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                for (s, label) in Style::ALL.iter().zip(["Glass", "Mesh", "Skeuo", "Neuro", "Line"]) {
-                    let on = self.ql.style == Some(*s);
-                    let g = ui.painter().layout_no_wrap(label.to_string(), f(13.0), if on { p.on_accent } else { p.text });
-                    let (cr, resp) = ui.allocate_exact_size(g.size() + vec2(20.0, 12.0), Sense::click());
-                    let fill = if on { p.accent } else if resp.hovered() { p.card_hi } else { p.card };
-                    ui.painter().rect(cr, CornerRadius::same(cr.height() as u8 / 2), fill, Stroke::new(1.0_f32, if on { p.accent } else { p.line }), StrokeKind::Inside);
-                    ui.painter().galley(cr.center() - g.size() / 2.0, g, p.text);
-                    if resp.on_hover_text(s.blurb()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        let a = self.store.personal.accent;
-                        self.ql.pick(*s, a);
+                    None => {
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, ph::IMAGE_BROKEN, f(36.0), Color32::from_white_alpha(120));
                     }
                 }
+                if let Some(s) = self.ql.styled().map(|_| self.ql.style.unwrap()) {
+                    let g = ui.painter().layout_no_wrap(format!("{}  {} preview", ph::EYE, s.name()), theme::bf(11.5), Color32::WHITE);
+                    let pr = Rect::from_min_size(r.min + vec2(10.0, 10.0), g.size() + vec2(16.0, 8.0));
+                    ui.painter().rect_filled(pr, CornerRadius::same(8), Color32::from_black_alpha(140));
+                    ui.painter().galley(pr.min + vec2(8.0, 4.0), g, Color32::WHITE);
+                }
+                ui.add_space(12.0);
+                ui.label(btxt(crate::pages::elide(title, 30), 16.0, p.text));
+                ui.label(txt(sub, 12.5, p.sub));
+                ui.add_space(12.0);
+                // size strip: each tile shows the real downscaled bitmap Windows would use
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    for (k, (boxw, draw)) in [(76.0, 60.0), (54.0, 40.0), (42.0, 32.0), (34.0, 16.0)].into_iter().enumerate() {
+                        ui.vertical(|ui| {
+                            let (br, _) = ui.allocate_exact_size(vec2(boxw, 76.0), Sense::hover());
+                            let tile = Rect::from_min_size(pos2(br.left(), br.bottom() - boxw), vec2(boxw, boxw));
+                            ui.painter().rect(tile, p.rs(), p.card, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+                            if let Some(t) = tex.get(k) {
+                                ui.painter().image(t.id(), Rect::from_center_size(tile.center(), vec2(draw, draw)), crate::pages::UV, Color32::WHITE);
+                            }
+                            ui.allocate_ui_with_layout(vec2(boxw, 16.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+                                ui.label(txt(format!("{}px", SIZES[k]), 11.5, p.sub));
+                            });
+                        });
+                    }
+                });
+                if chips {
+                    ui.add_space(14.0);
+                    ui.label(txt("QUICK STYLE  ·  preview", 11.0, p.faint));
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for (s, label) in Style::ALL.iter().zip(["Glass", "Mesh", "Skeuo", "Neuro", "Line"]) {
+                            let on = self.ql.style == Some(*s);
+                            let g = ui.painter().layout_no_wrap(label.to_string(), f(13.0), if on { p.on_accent } else { p.text });
+                            let (cr, resp) = ui.allocate_exact_size(g.size() + vec2(20.0, 12.0), Sense::click());
+                            let fill = if on {
+                                p.accent
+                            } else if resp.hovered() {
+                                p.card_hi
+                            } else {
+                                p.card
+                            };
+                            ui.painter().rect(cr, CornerRadius::same(cr.height() as u8 / 2), fill, Stroke::new(1.0_f32, if on { p.accent } else { p.line }), StrokeKind::Inside);
+                            ui.painter().galley(cr.center() - g.size() / 2.0, g, p.text);
+                            if resp.on_hover_text(s.blurb()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                let a = self.store.personal.accent;
+                                self.ql.pick(*s, a);
+                            }
+                        }
+                    });
+                }
             });
-        }
+        });
         // buttons pinned to the bottom of the pane
         let mut hit = None;
-        let rest = ui.available_rect_before_wrap();
-        let area = Rect::from_min_max(pos2(rest.left(), rest.bottom() - 88.0), rest.max);
+        let area = foot;
         ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             let w = (area.width() - 8.0) / 2.0;
             ui.horizontal(|ui| {

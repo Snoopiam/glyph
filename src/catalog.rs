@@ -45,14 +45,7 @@ pub fn file_types() -> Vec<Item> {
     let mut out = vec![];
     let mut push = |ext: String, cat: usize, out: &mut Vec<Item>| {
         if seen.insert(ext.clone()) {
-            out.push(Item {
-                id: format!("ft:{ext}"),
-                name: ext.clone(),
-                cat,
-                src: Src::Ext(ext.clone()),
-                spec: Spec::FileType(ext),
-                admin: false,
-            });
+            out.push(Item { id: format!("ft:{ext}"), name: ext.clone(), cat, src: Src::Ext(ext.clone()), spec: Spec::FileType(ext), admin: false });
         }
     };
     for (cat, list) in FT_LISTS.iter().enumerate() {
@@ -72,14 +65,7 @@ pub const WIN_CATS: [&str; 3] = ["Desktop & shell", "Folders", "Drives"];
 
 pub fn windows_items() -> Vec<Item> {
     let mut v = vec![];
-    let clsid = |id: &str, name: &str, guid: &str, value: &str, src: Src| Item {
-        id: format!("sys:{id}"),
-        name: name.into(),
-        cat: 0,
-        src,
-        spec: Spec::Fixed(winsys::clsid_target(guid, value)),
-        admin: false,
-    };
+    let clsid = |id: &str, name: &str, guid: &str, value: &str, src: Src| Item { id: format!("sys:{id}"), name: name.into(), cat: 0, src, spec: Spec::Fixed(winsys::clsid_target(guid, value)), admin: false };
     let parse = |g: &str| Src::Parse(format!("::{g}"));
     for (id, name, g) in [
         ("thispc", "This PC", "{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
@@ -112,14 +98,7 @@ pub fn windows_items() -> Vec<Item> {
             v.push(Item { id: format!("dir:{id}"), name: name.into(), cat: 1, src: Src::Path(s.clone()), spec: Spec::Fixed(Target::Folder(s)), admin: false });
         }
     }
-    let shell = |id: &str, name: &str, idx: u32, cat: usize| Item {
-        id: format!("shell:{id}"),
-        name: name.into(),
-        cat,
-        src: Src::Stock(idx as i32),
-        spec: Spec::Fixed(winsys::shell_icon_target(idx)),
-        admin: true,
-    };
+    let shell = |id: &str, name: &str, idx: u32, cat: usize| Item { id: format!("shell:{id}"), name: name.into(), cat, src: Src::Stock(idx as i32), spec: Spec::Fixed(winsys::shell_icon_target(idx)), admin: true };
     v.push(shell("folder", "Every Folder", 3, 1));
     v.push(shell("folderopen", "Open Folder", 4, 1));
     v.push(shell("fixed", "Hard Drive", 8, 2));
@@ -136,11 +115,7 @@ pub fn windows_items() -> Vec<Item> {
                 name: format!("Drive {}:", l as char),
                 cat: 2,
                 src: Src::Path(root),
-                spec: Spec::Fixed(Target::Reg {
-                    hklm: true,
-                    path: format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\{}\DefaultIcon", l as char),
-                    value: String::new(),
-                }),
+                spec: Spec::Fixed(Target::Reg { hklm: true, path: format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\{}\DefaultIcon", l as char), value: String::new() }),
                 admin: true,
             });
         }

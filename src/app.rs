@@ -5,10 +5,7 @@ use crate::folderart;
 use crate::state::{self, Change, Store};
 use crate::theme::{self, btxt, f, p, txt, Kind};
 use crate::winsys::{self, Rgba, Src, Target};
-use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, Id, Key, Layout, Margin, Rect, Sense,
-    Stroke, StrokeKind, TextureHandle, Ui,
-};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, Id, Key, Layout, Margin, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui};
 use egui_phosphor::regular as ph;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -26,30 +23,44 @@ pub enum Page {
     Settings,
 }
 
-pub const SET_TABS: [&str; 8] = ["Preferences", "Personalize", "Icon Guard", "Live folders", "Troubleshoot", "Backup", "AI Engines", "About"];
+// Live Folders is a Targets page in the sidebar, not a Settings tab
+pub const SET_TABS: [&str; 7] = ["Preferences", "Personalize", "Icon Guard", "Troubleshoot", "Backup", "AI Engines", "About"];
 /// Settings tab index of AI Engines (the editor's missing-key prompt jumps here).
-pub const TAB_AI: usize = 6;
+pub const TAB_AI: usize = 5;
 
 pub struct Icons {
     tx: Sender<(String, Src)>,
     rx: Receiver<(String, Option<Rgba>)>,
     tex: HashMap<String, TextureHandle>,
     asked: HashSet<String>,
+    /// Keys Windows had no icon for: answered, so they no longer count as pending (otherwise the
+    /// 30ms repaint below runs forever and burns CPU while idle).
+    failed: HashSet<String>,
 }
 
 impl Icons {
     fn new() -> Icons {
+        Self::with_loader(|s| {
+            winsys::com_init();
+            winsys::load_icon(s)
+        })
+    }
+    /// The loader runs on a worker thread (tests pass a fake one).
+    fn with_loader(load: impl Fn(&Src) -> Option<Rgba> + Send + 'static) -> Icons {
         let (tx, wrx) = channel::<(String, Src)>();
         let (wtx, rx) = channel();
         std::thread::spawn(move || {
-            winsys::com_init();
             while let Ok((k, s)) = wrx.recv() {
-                if wtx.send((k, winsys::load_icon(&s))).is_err() {
+                if wtx.send((k, load(&s))).is_err() {
                     break;
                 }
             }
         });
-        Icons { tx, rx, tex: HashMap::new(), asked: HashSet::new() }
+        Icons { tx, rx, tex: HashMap::new(), asked: HashSet::new(), failed: HashSet::new() }
+    }
+    /// Asked but not answered yet (loaded or failed).
+    fn pending(&self) -> bool {
+        self.asked.len() > self.tex.len() + self.failed.len()
     }
     pub fn get(&mut self, key: &str, src: &Src) -> Option<&TextureHandle> {
         if !self.asked.contains(key) {
@@ -62,19 +73,38 @@ impl Icons {
         let mut any = false;
         while let Ok((k, img)) = self.rx.try_recv() {
             any = true;
-            if let Some(i) = img {
-                let ci = egui::ColorImage::from_rgba_unmultiplied([i.w, i.h], &i.px);
-                self.tex.insert(k.clone(), ctx.load_texture(k, ci, egui::TextureOptions::LINEAR));
+            match img {
+                Some(i) => {
+                    let ci = egui::ColorImage::from_rgba_unmultiplied([i.w, i.h], &i.px);
+                    self.tex.insert(k.clone(), ctx.load_texture(k, ci, egui::TextureOptions::LINEAR));
+                }
+                None => {
+                    self.failed.insert(k);
+                }
             }
         }
-        if any || self.asked.len() > self.tex.len() {
+        if any || self.pending() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
     }
     pub fn clear(&mut self) {
         self.tex.clear();
         self.asked.clear();
+        self.failed.clear();
     }
+    /// Drop one icon so the next `get` loads it again.
+    pub fn forget(&mut self, key: &str) {
+        self.tex.remove(key);
+        self.asked.remove(key);
+        self.failed.remove(key);
+    }
+}
+
+/// A picture dropped on a target card, waiting for "Apply As-Is" or "Style in Studio".
+pub struct DropOffer {
+    pub id: String,
+    pub file: PathBuf,
+    pub at: egui::Pos2,
 }
 
 pub struct Editor {
@@ -105,11 +135,21 @@ pub struct App {
     pub apps: Vec<Item>,
     pub icons: Icons,
     pub editor: Option<Editor>,
+    /// Target cards drawn last frame (screen rect, item id), for files dropped onto one.
+    pub drop_zones: Vec<(Rect, String)>,
+    pub drop_offer: Option<DropOffer>,
     pub confirm: Option<Confirm>,
     pub toast: Option<(String, bool, f64)>,
     pub pending: BTreeMap<String, String>,
     pub search: String,
     pub notif_open: bool,
+    /// Window controls (min / max / close) and the bell, as drawn last frame.
+    chrome: Rect,
+    bell: Rect,
+    /// Search dropdown: open, keyboard-highlighted row, and where it was drawn.
+    search_open: bool,
+    search_sel: Option<usize>,
+    search_pop: Rect,
     pub drops_hooked: bool,
     /// Settings › AI Engines: typed (unsaved) keys and the saved keys' last 4 characters.
     pub ai_key_input: [String; 2],
@@ -137,10 +177,15 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, shot: Option<PathBuf>, startup: Option<crate::actions::Cmd>) -> App {
+    pub fn new(cc: &eframe::CreationContext, shot: Option<PathBuf>, startup: Option<Result<crate::actions::Cmd, String>>) -> App {
         if shot.is_some() {
             // check pictures start clean: no scroll offsets or open panels restored from a real session
             cc.egui_ctx.memory_mut(|m| *m = egui::Memory::default());
+        }
+        // layout checks: `--size WxH` wins over a remembered window size
+        if let Some((w, h)) = std::env::args().skip_while(|a| a != "--size").nth(1).and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))) {
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w, h)));
         }
         theme::install_fonts(&cc.egui_ctx);
         let mut store = if shot.is_some() { Store::default() } else { Store::load() };
@@ -158,9 +203,12 @@ impl App {
         let apps = catalog::apps();
         let bridge_rx = if shot.is_none() { crate::bridge::serve(cc.egui_ctx.clone()) } else { None };
         let mut ext = std::collections::VecDeque::new();
-        if let Some(cmd) = startup {
+        let mut link_err = None;
+        match startup {
             // a link that started the app: same path as any outside request (no one waits for the reply)
-            ext.push_back(crate::bridge::Request { cmd, reply: std::sync::mpsc::channel().0 });
+            Some(Ok(cmd)) => ext.push_back(crate::bridge::Request { cmd, reply: std::sync::mpsc::channel().0 }),
+            Some(Err(e)) => link_err = Some((format!("Couldn't open that glyph:// link: {e}"), true, 0.0)),
+            None => {}
         }
         App {
             store,
@@ -173,14 +221,21 @@ impl App {
             apps,
             icons: Icons::new(),
             editor: None,
+            drop_zones: Vec::new(),
+            drop_offer: None,
             confirm: None,
-            toast: None,
+            toast: link_err,
             drops_hooked: false,
             ai_key_input: Default::default(),
             ai_key_saved: None,
             pending: BTreeMap::new(),
             search: String::new(),
             notif_open: false,
+            chrome: Rect::NOTHING,
+            bell: Rect::NOTHING,
+            search_open: false,
+            search_sel: None,
+            search_pop: Rect::NOTHING,
             new_profile: None,
             guard_issues: vec![],
             last_guard: 0.0,
@@ -235,7 +290,12 @@ impl App {
                 }
                 if let Some(e) = std::env::args().skip_while(|a| a != "--engine").nth(1) {
                     // check pictures only (screenshot mode runs on a fresh default store)
-                    let e = match e.as_str() { "openai" => crate::ai::Engine::OpenAI, "fal" => crate::ai::Engine::Fal, "comfy" => crate::ai::Engine::Comfy, _ => crate::ai::Engine::Local };
+                    let e = match e.as_str() {
+                        "openai" => crate::ai::Engine::OpenAI,
+                        "fal" => crate::ai::Engine::Fal,
+                        "comfy" => crate::ai::Engine::Comfy,
+                        _ => crate::ai::Engine::Local,
+                    };
                     self.store.settings.ai_engine = e;
                 }
                 self.studio.auto_generate = true;
@@ -254,6 +314,9 @@ impl App {
         }
         if std::env::args().any(|a| a == "--light") {
             self.store.settings.theme = 0;
+        }
+        if std::env::args().any(|a| a == "--collapsed") {
+            self.store.settings.sidebar_collapsed = true; // layout checks with the narrow sidebar
         }
         self
     }
@@ -295,7 +358,7 @@ impl App {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             std::fs::copy(path, &dst).map_err(|e| e.to_string())?;
             Ok(format!("{},0", dst.display()))
-        } else if [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"].iter().any(|e| lower.ends_with(e)) {
+        } else if [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".svg"].iter().any(|e| lower.ends_with(e)) {
             let dst = dir.join(format!("{stem}-{}.ico", &tag[..6]));
             folderart::image_to_ico(path, &dst)?;
             Ok(format!("{},0", dst.display()))
@@ -307,6 +370,7 @@ impl App {
     pub fn set_icon(&mut self, id: &str, icon: String) {
         if self.store.settings.auto_apply {
             self.apply_now(id, &icon);
+            self.sweep_staged();
         } else {
             self.pending.insert(id.to_string(), icon);
             self.toast("Added to pending changes. Press Apply all when ready.", false);
@@ -315,6 +379,22 @@ impl App {
 
     pub fn apply_now(&mut self, id: &str, icon: &str) -> bool {
         let Some(it) = self.find(id).cloned() else { return false };
+        // a staged picture is temporary: Windows gets a lasting copy in Glyph's icons folder
+        let imported;
+        let icon = if winsys::split_loc(icon).0.to_lowercase().starts_with(&state::staged_dir().to_string_lossy().to_lowercase()) {
+            match self.import_icon(&winsys::split_loc(icon).0) {
+                Ok(loc) => {
+                    imported = loc;
+                    imported.as_str()
+                }
+                Err(e) => {
+                    self.toast(e, true);
+                    return false;
+                }
+            }
+        } else {
+            icon
+        };
         // Keep the very first backup so Reset always returns to the true original.
         let (target, prior) = match self.store.changes.get(id) {
             Some(c) => (c.target.clone(), Some(c.backup.clone())),
@@ -342,8 +422,7 @@ impl App {
         match winsys::restore(&c.target, &c.backup) {
             Ok(()) => {
                 self.store.changes.remove(id);
-                self.icons.tex.remove(&format!("i:{id}"));
-                self.icons.asked.remove(&format!("i:{id}"));
+                self.icons.forget(&format!("i:{id}"));
                 self.store.log(ph::ARROW_COUNTER_CLOCKWISE, format!("Put back the original icon of {}", c.name));
                 self.store.save();
                 true
@@ -359,7 +438,7 @@ impl App {
         let ids: Vec<String> = self.store.changes.keys().cloned().collect();
         let n = ids.len();
         let failed = ids.iter().filter(|id| !self.reset_item(id)).count();
-        self.pending.clear();
+        self.clear_pending();
         self.live_off();
         self.store.active_profile = None;
         self.store.log(ph::ARROW_COUNTER_CLOCKWISE, format!("Reset {} icons", n - failed));
@@ -373,7 +452,24 @@ impl App {
     pub fn apply_pending(&mut self) {
         let p = std::mem::take(&mut self.pending);
         let n = p.iter().filter(|(id, icon)| self.apply_now(id, icon)).count();
+        self.sweep_staged();
         self.toast(format!("Applied {n} of {} changes", p.len()), n != p.len());
+    }
+
+    /// Drop the queue (Discard / Reset all) and the staged pictures it held.
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.sweep_staged();
+    }
+
+    /// Delete staged pictures nothing pending refers to any more (applied ones were copied).
+    pub fn sweep_staged(&self) {
+        let queued: Vec<String> = self.pending.values().map(|v| winsys::split_loc(v).0.to_lowercase()).collect();
+        for f in std::fs::read_dir(state::staged_dir()).into_iter().flatten().flatten() {
+            if !queued.contains(&f.path().to_string_lossy().to_lowercase()) {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
     }
 
     pub fn apply_profile(&mut self, i: usize) {
@@ -514,6 +610,11 @@ impl App {
         }
         let r = ctx.screen_rect();
         let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+        // the Close / Maximize / Minimize buttons reach the window's top-right edge: a click there
+        // is theirs, not a resize
+        if self.chrome.expand(2.0).contains(pos) || ctx.dragged_id().is_some() {
+            return;
+        }
         let m = 5.0;
         use egui::ResizeDirection as D;
         let (l, rt, t, b) = (pos.x < r.left() + m, pos.x > r.right() - m, pos.y < r.top() + m, pos.y > r.bottom() - m);
@@ -650,7 +751,7 @@ impl App {
                             ui.label(txt(ph::QUESTION, 19.0, p.sub));
                             if ui.add(egui::Label::new(txt("Help", 15.0, p.text)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 self.page = Page::Settings;
-                                self.set_tab = 7;
+                                self.set_tab = SET_TABS.len() - 1; // About
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -677,121 +778,148 @@ impl App {
 
     fn topbar(&mut self, ctx: &egui::Context) {
         let p = p();
-        egui::TopBottomPanel::top("top")
-            .exact_height(62.0)
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 18, right: 0, top: 0, bottom: 0 }).stroke(Stroke::new(1.0_f32, p.line)))
-            .show(ctx, |ui| {
-                let full = ui.max_rect();
-                let bg = ui.interact(full, Id::new("top_drag"), Sense::click_and_drag());
-                if bg.drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                if bg.double_clicked() {
-                    let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
-                }
-                ui.horizontal_centered(|ui| {
-                    // path bar: ‹  Glyph › Apps › Chrome
-                    // back chevron only when there's somewhere to go back to
-                    if self.page != Page::Overview {
-                        let (back, back_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                        if back_resp.hovered() {
-                            ui.painter().rect_filled(back, p.rs(), p.card_hi);
-                        }
-                        ui.painter().text(back.center(), Align2::CENTER_CENTER, ph::CARET_LEFT, f(16.0), p.text);
-                        if back_resp.on_hover_text("Back to Overview").clicked() {
-                            self.page = Page::Overview;
-                        }
+        egui::TopBottomPanel::top("top").exact_height(62.0).frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 18, right: 0, top: 0, bottom: 0 }).stroke(Stroke::new(1.0_f32, p.line))).show(ctx, |ui| {
+            let full = ui.max_rect();
+            let bg = ui.interact(full, Id::new("top_drag"), Sense::click_and_drag());
+            if bg.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if bg.double_clicked() {
+                let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
+            }
+            ui.horizontal_centered(|ui| {
+                // path bar: ‹  Glyph › Apps › Chrome
+                // back chevron only when there's somewhere to go back to
+                if self.page != Page::Overview {
+                    let (back, back_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                    if back_resp.hovered() {
+                        ui.painter().rect_filled(back, p.rs(), p.card_hi);
                     }
-                    ui.add_space(4.0);
-                    let (page_name, which) = match self.page {
-                        Page::Overview => (None, None),
-                        Page::FileTypes => (Some("File Types"), Some(0)),
-                        Page::Windows => (Some("Windows"), Some(1)),
-                        Page::Apps => (Some("Apps"), Some(2)),
-                        Page::LiveFolders => (Some("Live Folders"), None),
-                        Page::Profiles => (Some("Profiles"), None),
-                        Page::IconEditor => (Some("Icon Editor"), None),
-                        Page::Settings => (Some(SET_TABS[self.set_tab.min(SET_TABS.len() - 1)]), None),
-                    };
-                    let leaf = match (which, self.page) {
-                        (Some(w), _) => self.sel[w].as_ref().and_then(|id| self.find(id)).map(|it| it.name.clone()),
-                        (_, Page::Profiles) => self.sel_profile.and_then(|i| self.store.profiles.get(i)).map(|pr| pr.name.clone()),
-                        _ => None,
-                    };
-                    // Overview is the root; sub-pages read  ‹ Overview › Apps › Chrome
-                    let mut parts: Vec<String> = vec!["Overview".into()];
-                    if self.page == Page::Settings {
-                        parts.push("Settings".into());
+                    ui.painter().text(back.center(), Align2::CENTER_CENTER, ph::CARET_LEFT, f(16.0), p.text);
+                    if back_resp.on_hover_text("Back to Overview").clicked() {
+                        self.page = Page::Overview;
                     }
-                    parts.extend(page_name.map(String::from));
-                    parts.extend(leaf.map(|l| crate::pages::elide(&l, 32)));
+                }
+                ui.add_space(4.0);
+                let (page_name, which) = match self.page {
+                    Page::Overview => (None, None),
+                    Page::FileTypes => (Some("File Types"), Some(0)),
+                    Page::Windows => (Some("Windows"), Some(1)),
+                    Page::Apps => (Some("Apps"), Some(2)),
+                    Page::LiveFolders => (Some("Live Folders"), None),
+                    Page::Profiles => (Some("Profiles"), None),
+                    Page::IconEditor => (Some("Icon Editor"), None),
+                    Page::Settings => (Some(SET_TABS[self.set_tab.min(SET_TABS.len() - 1)]), None),
+                };
+                let leaf = match (which, self.page) {
+                    (Some(w), _) => self.sel[w].as_ref().and_then(|id| self.find(id)).map(|it| it.name.clone()),
+                    (_, Page::Profiles) => self.sel_profile.and_then(|i| self.store.profiles.get(i)).map(|pr| pr.name.clone()),
+                    _ => None,
+                };
+                // Overview is the root; sub-pages read  ‹ Overview › Apps › Chrome
+                let mut parts: Vec<String> = vec!["Overview".into()];
+                if self.page == Page::Settings {
+                    parts.push("Settings".into());
+                }
+                parts.extend(page_name.map(String::from));
+                parts.extend(leaf.map(|l| crate::pages::elide(&l, 32)));
+                // room left of the view switcher and the right group (search, bell, window buttons):
+                // drop leading crumbs, then shorten the last, so the path never runs under the search box
+                let search_w = Self::search_width(ui.ctx());
+                let right_w = 150.0 + 26.0 + 36.0 + 14.0 + search_w + if which.is_some() { 146.0 } else { 0.0 };
+                let budget = (ui.available_width() - right_w - 16.0).max(60.0);
+                let est = |ps: &[String]| ps.iter().map(|s| s.chars().count() as f32 * 7.6).sum::<f32>() + ps.len().saturating_sub(1) as f32 * 22.0;
+                let mut dropped = 0;
+                while parts.len() > 1 && est(&parts) > budget {
+                    parts.remove(0);
+                    dropped += 1;
+                }
+                if est(&parts) > budget {
                     let last = parts.len() - 1;
-                    for (k, part) in parts.iter().enumerate() {
-                        if k > 0 {
-                            ui.label(txt(ph::CARET_RIGHT, 12.0, p.faint));
-                        }
-                        let resp = ui.add(egui::Label::new(if k == last { btxt(part, 14.0, p.text) } else { txt(part, 14.0, p.sub) }).sense(Sense::click()));
-                        if resp.clicked() && k == 0 {
-                            self.page = Page::Overview;
-                        } else if resp.clicked() && k == 1 && which.is_some() {
-                            self.sel[which.unwrap()] = None;
-                        }
+                    let room = ((budget - est(&parts[..last]) - if last > 0 { 22.0 } else { 0.0 }) / 7.6).max(4.0) as usize;
+                    parts[last] = crate::pages::elide(&parts[last], room);
+                }
+                let last = parts.len() - 1;
+                for (k, part) in parts.iter().enumerate() {
+                    if k > 0 {
+                        ui.label(txt(ph::CARET_RIGHT, 12.0, p.faint));
                     }
-                    if which.is_some() {
-                        ui.add_space(18.0);
-                        let mut v = self.store.settings.browse.min(2);
-                        if theme::segmented(ui, &mut v, &[(ph::LIST_BULLETS, ""), (ph::COLUMNS, ""), (ph::SQUARES_FOUR, "")]) {
-                            self.store.settings.browse = v;
-                            self.store.save();
-                        }
+                    let resp = ui.add(egui::Label::new(if k == last { btxt(part, 14.0, p.text) } else { txt(part, 14.0, p.sub) }).sense(Sense::click()));
+                    let k = k + dropped; // position in the full path
+                    if resp.clicked() && k == 0 {
+                        self.page = Page::Overview;
+                    } else if resp.clicked() && k == 1 && which.is_some() {
+                        self.sel[which.unwrap()] = None;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        for (icon, cmd) in [(ph::X, 2), (ph::SQUARE, 1), (ph::MINUS, 0)] {
-                            let (r, resp) = ui.allocate_exact_size(vec2(50.0, 62.0), Sense::click());
-                            if resp.hovered() {
-                                ui.painter().rect_filled(r, CornerRadius::ZERO, if cmd == 2 { Color32::from_rgb(196, 43, 28) } else { p.card });
-                            }
-                            ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, f(15.0), p.text);
-                            if resp.clicked() {
-                                match cmd {
-                                    0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
-                                    1 => {
-                                        let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
-                                    }
-                                    _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                                }
-                            }
-                        }
-                        ui.add_space(26.0);
-                        // bell
-                        let unread = self.store.activity.iter().filter(|a| a.at > self.store.seen_at).count();
-                        let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+                }
+                if which.is_some() {
+                    ui.add_space(18.0);
+                    let mut v = self.store.settings.browse.min(2);
+                    if theme::segmented(ui, &mut v, &[(ph::LIST_BULLETS, ""), (ph::COLUMNS, ""), (ph::SQUARES_FOUR, "")]) {
+                        self.store.settings.browse = v;
+                        self.store.save();
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let mut controls = Rect::NOTHING;
+                    for (icon, cmd) in [(ph::X, 2), (ph::SQUARE, 1), (ph::MINUS, 0)] {
+                        let (r, resp) = ui.allocate_exact_size(vec2(50.0, 62.0), Sense::click());
+                        controls = controls.union(r);
                         if resp.hovered() {
-                            ui.painter().rect_filled(r, p.rs(), p.card);
+                            ui.painter().rect_filled(r, CornerRadius::ZERO, if cmd == 2 { Color32::from_rgb(196, 43, 28) } else { p.card });
                         }
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, ph::BELL, f(19.0), p.text);
-                        if unread > 0 {
-                            ui.painter().circle_filled(r.center() + vec2(7.0, -8.0), 4.5, p.accent);
-                        }
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, f(15.0), p.text);
                         if resp.clicked() {
-                            self.notif_open = !self.notif_open;
-                            self.store.seen_at = state::now();
-                            self.store.save();
+                            match cmd {
+                                0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                                1 => {
+                                    let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
+                                }
+                                _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                            }
                         }
-                        ui.add_space(14.0);
-                        self.search_box(ui);
-                    });
+                    }
+                    self.chrome = controls;
+                    ui.add_space(26.0);
+                    // bell
+                    let unread = self.store.activity.iter().filter(|a| a.at > self.store.seen_at).count();
+                    let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+                    self.bell = r;
+                    if resp.hovered() {
+                        ui.painter().rect_filled(r, p.rs(), p.card);
+                    }
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, ph::BELL, f(19.0), p.text);
+                    if unread > 0 {
+                        ui.painter().circle_filled(r.center() + vec2(7.0, -8.0), 4.5, p.accent);
+                    }
+                    if resp.clicked() {
+                        self.notif_open = !self.notif_open;
+                        self.store.seen_at = state::now();
+                        self.store.save();
+                    }
+                    ui.add_space(14.0);
+                    self.search_box(ui);
                 });
             });
+        });
+    }
+
+    /// The search box shrinks on narrow windows so the breadcrumb keeps room.
+    fn search_width(ctx: &egui::Context) -> f32 {
+        if ctx.screen_rect().width() < 1100.0 {
+            200.0
+        } else {
+            286.0
+        }
     }
 
     fn search_box(&mut self, ui: &mut Ui) {
         let p = p();
         let id = Id::new("search");
-        let (r, _) = ui.allocate_exact_size(vec2(286.0, 36.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(Self::search_width(ui.ctx()), 36.0), Sense::hover());
         let focused = ui.memory(|m| m.has_focus(id));
         ui.painter().rect(r, p.rs(), p.card, if focused { Stroke::new(1.0_f32, p.accent) } else { Stroke::NONE }, StrokeKind::Inside);
         ui.painter().text(pos2(r.left() + 20.0, r.center().y), Align2::CENTER_CENTER, ph::MAGNIFYING_GLASS, f(17.0), p.accent);
@@ -802,7 +930,7 @@ impl App {
             egui::TextEdit::singleline(&mut self.search)
                 .id(id)
                 .frame(false)
-                .hint_text(txt("Search icons or actions...", 14.0, p.sub))
+                .hint_text(txt(if r.width() < 250.0 { "Search..." } else { "Search icons or actions..." }, 14.0, p.sub))
                 .font(f(14.0))
                 .vertical_align(Align::Center),
         );
@@ -813,8 +941,21 @@ impl App {
             self.search.clear();
             te.surrender_focus();
         }
+        if te.changed() || te.gained_focus() {
+            self.search_open = true;
+            if te.changed() {
+                self.search_sel = None;
+            }
+        }
+        // a click anywhere outside the box and its dropdown closes the dropdown (the text stays)
+        let outside = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !r.contains(p) && !self.search_pop.contains(p)));
+        if outside {
+            self.search_open = false;
+            te.surrender_focus();
+        }
         let q = self.search.trim().to_lowercase();
-        if q.is_empty() {
+        if q.is_empty() || !self.search_open {
+            self.search_pop = Rect::NOTHING;
             return;
         }
         let results: Vec<(String, String, &'static str)> = self
@@ -842,53 +983,89 @@ impl App {
             acts.push((d.code.to_string(), d.title.to_string(), d.args.iter().all(|a| !a.2)));
         }
         let mut run_act: Option<(String, bool)> = None;
-        let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        // the Enter that picks a result is ours: the page below would read it as "change this icon"
+        let enter = te.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
         let mut open = None;
-        egui::Area::new(Id::new("search_pop")).order(egui::Order::Foreground).fixed_pos(pos2(r.left(), r.bottom() + 6.0)).show(ui.ctx(), |ui| {
-            egui::Frame::new().fill(p.card).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.line)).inner_margin(Margin::same(8)).shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(90) }).show(ui, |ui| {
-                ui.set_width(r.width() - 16.0);
-                if results.is_empty() && acts.is_empty() {
-                    ui.label(txt("Nothing matches.", 13.5, p.sub));
-                }
-                for (code, title, ready) in &acts {
-                    let resp = ui.horizontal(|ui| {
-                        ui.label(txt(ph::LIGHTNING, 18.0, p.accent));
-                        ui.label(txt(title, 14.0, p.text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(txt(crate::pages::elide(code, 22), 11.5, p.faint)));
-                    });
-                    let resp = ui.interact(resp.response.rect, Id::new(("act", code)), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft.gamma_multiply(0.5));
+        // Up / Down walk the rows (actions first, then icons); Enter takes the highlighted one
+        let rows = acts.len() + results.len();
+        if te.has_focus() && rows > 0 {
+            let (up, down) = ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
+            if down {
+                self.search_sel = Some(self.search_sel.map_or(0, |k| (k + 1) % rows));
+            }
+            if up {
+                self.search_sel = Some(self.search_sel.map_or(rows - 1, |k| (k + rows - 1) % rows));
+            }
+        }
+        let sel = self.search_sel.filter(|&k| k < rows);
+        // names are shortened to the room left of the right-aligned tag, so the two never collide
+        let chars = |room: f32| (room / 7.4).max(6.0) as usize;
+        // at least 320pt wide (the box itself shrinks on small windows), kept inside the window
+        let pop_w = r.width().max(320.0);
+        let pop_x = r.left().min(ui.ctx().screen_rect().right() - pop_w - 12.0);
+        let pop = egui::Area::new(Id::new("search_pop")).order(egui::Order::Foreground).fixed_pos(pos2(pop_x, r.bottom() + 6.0)).show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(p.card)
+                .corner_radius(p.r())
+                .stroke(Stroke::new(1.0_f32, p.line))
+                .inner_margin(Margin::same(8))
+                .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(90) })
+                .show(ui, |ui| {
+                    ui.set_width(pop_w - 16.0);
+                    if results.is_empty() && acts.is_empty() {
+                        ui.label(txt("Nothing matches.", 13.5, p.sub));
                     }
-                    if resp.clicked() {
-                        run_act = Some((code.clone(), *ready));
-                    }
-                }
-                if !acts.is_empty() && !results.is_empty() {
-                    ui.separator();
-                }
-                for (id, name, kind) in &results {
-                    let resp = ui.horizontal(|ui| {
-                        let it = self.find(id).cloned();
-                        let tex = it.and_then(|it| self.item_tex(&it));
-                        let (ir, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-                        if let Some(t) = tex {
-                            ui.painter().image(t, ir, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    let w = pop_w - 16.0;
+                    for (k, (code, title, ready)) in acts.iter().enumerate() {
+                        let resp = ui.horizontal(|ui| {
+                            ui.label(txt(ph::LIGHTNING, 18.0, p.accent));
+                            ui.label(txt(crate::pages::elide(title, chars(w - 26.0 - 96.0)), 14.0, p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(txt(crate::pages::elide(code, 14), 11.5, p.faint)));
+                        });
+                        let resp = ui.interact(resp.response.rect, Id::new(("act", code)), Sense::click());
+                        if sel == Some(k) {
+                            ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft.gamma_multiply(0.5));
                         }
-                        ui.label(txt(name, 14.0, p.text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(txt(*kind, 12.0, p.faint)));
-                    });
-                    let resp = ui.interact(resp.response.rect, Id::new(("sr", id)), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft.gamma_multiply(0.5));
+                        if resp.clicked() {
+                            run_act = Some((code.clone(), *ready));
+                        }
                     }
-                    if resp.clicked() {
-                        open = Some(id.clone());
+                    if !acts.is_empty() && !results.is_empty() {
+                        ui.separator();
                     }
-                }
-            });
+                    for (k, (id, name, kind)) in results.iter().enumerate() {
+                        let resp = ui.horizontal(|ui| {
+                            let it = self.find(id).cloned();
+                            let tex = it.and_then(|it| self.item_tex(&it));
+                            let (ir, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                            if let Some(t) = tex {
+                                ui.painter().image(t, ir, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                            }
+                            ui.label(txt(crate::pages::elide(name, chars(w - 32.0 - 74.0)), 14.0, p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(txt(*kind, 12.0, p.faint)));
+                        });
+                        let resp = ui.interact(resp.response.rect, Id::new(("sr", id)), Sense::click());
+                        if sel == Some(acts.len() + k) {
+                            ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft.gamma_multiply(0.5));
+                        }
+                        if resp.clicked() {
+                            open = Some(id.clone());
+                        }
+                    }
+                });
         });
-        if enter {
+        self.search_pop = pop.response.rect;
+        if enter && sel.is_some() {
+            let k = sel.unwrap_or_default();
+            match acts.get(k) {
+                Some(a) => run_act = Some((a.0.clone(), a.2)),
+                None => open = results.get(k - acts.len()).map(|r| r.0.clone()),
+            }
+        } else if enter {
             match (acts.first(), results.first()) {
                 (Some(a), _) if a.1.starts_with("Run:") || results.is_empty() => run_act = Some((a.0.clone(), a.2)),
                 (_, Some(r)) => open = Some(r.0.clone()),
@@ -909,6 +1086,7 @@ impl App {
         }
         if let Some(id) = open {
             self.search.clear();
+            self.search_sel = None;
             self.reveal(&id);
         }
     }
@@ -926,15 +1104,61 @@ impl App {
         self.sel[which] = Some(id.to_string());
     }
 
-    pub fn open_editor(&mut self, id: &str) {
-        self.editor = Some(Editor {
-            id: id.to_string(),
-            choice: None,
-            library: 0,
-            lib_path: String::new(),
-            lib_count: 0,
-            error: None,
+    /// The popover for a picture dropped on a target card: apply it as-is (converted to a
+    /// multi-size .ico) or open it in Studio bound to that target.
+    fn drop_offer_ui(&mut self, ctx: &egui::Context) {
+        let Some(off) = &self.drop_offer else { return };
+        let (id, file, at) = (off.id.clone(), off.file.clone(), off.at);
+        let Some(it) = self.find(&id).cloned() else {
+            self.drop_offer = None;
+            return;
+        };
+        let p = p();
+        let fname = file.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let (mut apply, mut studio, mut cancel) = (false, false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        egui::Area::new(Id::new("drop_offer")).order(egui::Order::Foreground).fixed_pos(at + vec2(8.0, 8.0)).constrain(true).show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(p.card_hi)
+                .corner_radius(p.r())
+                .stroke(Stroke::new(1.0_f32, p.accent))
+                .inner_margin(Margin::same(14))
+                .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(110) })
+                .show(ui, |ui| {
+                    ui.set_max_width(320.0);
+                    ui.horizontal(|ui| {
+                        ui.label(btxt(format!("{}  New icon for {}", ph::IMAGE, crate::pages::elide(&it.name, 26)), 14.0, p.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| cancel |= theme::button(ui, Kind::Ghost, ph::X, "").on_hover_text("Cancel (Esc)").clicked());
+                    });
+                    ui.label(txt(crate::pages::elide(&fname, 44), 12.0, p.sub));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        apply = theme::button(ui, Kind::Primary, ph::CHECK, "Apply As-Is").on_hover_text("Convert to a multi-size .ico and apply it (or add it to pending changes)").clicked();
+                        studio = theme::button(ui, Kind::Secondary, ph::MAGIC_WAND, "Style in Studio").on_hover_text("Open it in the Icon Editor, ready to apply to this target").clicked();
+                    });
+                });
         });
+        if apply {
+            match self.import_icon(&file.to_string_lossy()) {
+                Ok(loc) => self.set_icon(&id, loc),
+                Err(e) => self.toast(format!("Couldn't convert {fname}: {e}"), true),
+            }
+        }
+        if studio {
+            match crate::iconedit::load_picture(&file.to_string_lossy()) {
+                Ok(img) => {
+                    self.studio.set_source(img, it.name.clone(), Some(id.clone()));
+                    self.page = Page::IconEditor;
+                }
+                Err(e) => self.toast(format!("Couldn't open {fname}: {e}"), true),
+            }
+        }
+        if apply || studio || cancel {
+            self.drop_offer = None;
+        }
+    }
+
+    pub fn open_editor(&mut self, id: &str) {
+        self.editor = Some(Editor { id: id.to_string(), choice: None, library: 0, lib_path: String::new(), lib_count: 0, error: None });
     }
 
     fn editor_ui(&mut self, ctx: &egui::Context) {
@@ -945,13 +1169,7 @@ impl App {
             return;
         };
         let ed = self.editor.as_mut().unwrap();
-        const LIBS: [(&str, &str); 5] = [
-            ("Modern", "imageres.dll"),
-            ("Classic", "shell32.dll"),
-            ("Devices", "DDORes.dll"),
-            ("Network", "netshell.dll"),
-            ("Old school", "moricons.dll"),
-        ];
+        const LIBS: [(&str, &str); 5] = [("Modern", "imageres.dll"), ("Classic", "shell32.dll"), ("Devices", "DDORes.dll"), ("Network", "netshell.dll"), ("Old school", "moricons.dll")];
         if ed.lib_path.is_empty() {
             let sys = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\System32\\";
             ed.lib_path = sys + LIBS[ed.library].1;
@@ -994,10 +1212,7 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if theme::button(ui, Kind::Secondary, ph::FOLDER_OPEN, "Choose a file…").clicked() {
-                    if let Some(f) = rfd::FileDialog::new()
-                        .add_filter("Icons and pictures", &["ico", "png", "jpg", "jpeg", "bmp", "webp", "exe", "dll", "icl"])
-                        .pick_file()
-                    {
+                    if let Some(f) = rfd::FileDialog::new().add_filter("Icons and pictures", &["ico", "png", "jpg", "jpeg", "bmp", "webp", "exe", "dll", "icl"]).pick_file() {
                         let fs = f.to_string_lossy().to_string();
                         let low = fs.to_lowercase();
                         if low.ends_with(".exe") || low.ends_with(".dll") || low.ends_with(".icl") {
@@ -1111,11 +1326,7 @@ impl App {
             Some(1) => {
                 let choice = self.editor.as_ref().and_then(|e| e.choice.clone()).unwrap_or_default();
                 let (fp, _) = winsys::split_loc(&choice);
-                let res = if std::path::Path::new(&fp).extension().is_some_and(|e| ["exe", "dll", "icl"].contains(&e.to_string_lossy().to_lowercase().as_str())) {
-                    Ok(choice.clone())
-                } else {
-                    self.import_icon(&fp)
-                };
+                let res = if std::path::Path::new(&fp).extension().is_some_and(|e| ["exe", "dll", "icl"].contains(&e.to_string_lossy().to_lowercase().as_str())) { Ok(choice.clone()) } else { self.import_icon(&fp) };
                 match res {
                     Ok(loc) => {
                         let before = self.store.changes.len();
@@ -1127,11 +1338,10 @@ impl App {
                     Err(e) => self.editor.as_mut().unwrap().error = Some(e),
                 }
             }
-            Some(2)
-                if self.reset_item(&id) => {
-                    self.toast(format!("{} is back to the Windows default", it.name), false);
-                    close = true;
-                }
+            Some(2) if self.reset_item(&id) => {
+                self.toast(format!("{} is back to the Windows default", it.name), false);
+                close = true;
+            }
             _ => {}
         }
         if close {
@@ -1198,19 +1408,29 @@ impl App {
         let p = p();
         // pending changes bar
         if !self.pending.is_empty() {
-            egui::Area::new(Id::new("pending")).order(egui::Order::Foreground).anchor(Align2::CENTER_BOTTOM, vec2(100.0, -22.0)).show(ctx, |ui| {
-                egui::Frame::new().fill(p.card_hi).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.accent)).inner_margin(Margin::symmetric(18, 10)).shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(100) }).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(btxt(format!("{}  {} changes ready", ph::STACK, self.pending.len()), 14.5, p.text));
-                        ui.add_space(16.0);
-                        if theme::button(ui, Kind::Secondary, "", "Discard").clicked() {
-                            self.pending.clear();
-                        }
-                        if theme::button(ui, Kind::Primary, ph::CHECK, "Apply all").clicked() {
-                            self.apply_pending();
-                        }
+            // centred on the page area: half the sidebar to the right, half the QuickLook panel to the left
+            let side = if self.store.settings.sidebar_collapsed { 76.0 } else { 224.0 };
+            let ql = if matches!(self.page, Page::FileTypes | Page::Windows | Page::Apps | Page::LiveFolders | Page::Profiles) { 316.0 } else { 0.0 };
+            egui::Area::new(Id::new("pending")).order(egui::Order::Foreground).anchor(Align2::CENTER_BOTTOM, vec2((side - ql) / 2.0, -22.0)).show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.card_hi)
+                    .corner_radius(p.r())
+                    .stroke(Stroke::new(1.0_f32, p.accent))
+                    .inner_margin(Margin::symmetric(18, 10))
+                    .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(100) })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let n = self.pending.len();
+                            ui.label(btxt(format!("{}  {n} change{} ready", ph::STACK, if n == 1 { "" } else { "s" }), 14.5, p.text));
+                            ui.add_space(16.0);
+                            if theme::button(ui, Kind::Secondary, "", "Discard").clicked() {
+                                self.clear_pending();
+                            }
+                            if theme::button(ui, Kind::Primary, ph::CHECK, "Apply all").clicked() {
+                                self.apply_pending();
+                            }
+                        });
                     });
-                });
             });
         }
         // toast
@@ -1219,7 +1439,9 @@ impl App {
             *t += dt;
             let life = *t;
             let (msg, err) = (msg.clone(), *err);
-            egui::Area::new(Id::new("toast")).order(egui::Order::Tooltip).anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, -24.0)).show(ctx, |ui| {
+            // above the pending-changes bar when it shows: on a narrow window they'd overlap
+            let lift = if self.pending.is_empty() { -24.0 } else { -88.0 };
+            egui::Area::new(Id::new("toast")).order(egui::Order::Tooltip).anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, lift)).show(ctx, |ui| {
                 egui::Frame::new().fill(p.card_hi).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, if err { p.danger } else { p.line })).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
                     ui.set_max_width(380.0);
                     ui.horizontal(|ui| {
@@ -1234,35 +1456,53 @@ impl App {
             });
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             // admin prompts stay until acted on or replaced
-            if life > if err { if winsys::needs_admin(&msg) { 20.0 } else { 7.0 } } else { 3.5 } {
+            if life
+                > if err {
+                    if winsys::needs_admin(&msg) {
+                        20.0
+                    } else {
+                        7.0
+                    }
+                } else {
+                    3.5
+                }
+            {
                 self.toast = None;
             }
         }
         // notifications
         if self.notif_open {
             let r = ctx.screen_rect();
-            let area = egui::Area::new(Id::new("notif")).order(egui::Order::Foreground).fixed_pos(pos2(r.right() - 560.0, 58.0)).show(ctx, |ui| {
-                egui::Frame::new().fill(p.card).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.line)).inner_margin(Margin::same(16)).shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(100) }).show(ui, |ui| {
-                    ui.set_width(340.0);
-                    ui.label(btxt("Notifications", 16.0, p.text));
-                    ui.add_space(6.0);
-                    if self.store.activity.is_empty() {
-                        ui.label(txt("You're all caught up.", 13.5, p.sub));
-                    }
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        for a in self.store.activity.iter().take(30) {
-                            ui.horizontal(|ui| {
-                                ui.label(txt(&a.glyph, 16.0, p.accent));
-                                ui.vertical(|ui| {
-                                    ui.label(txt(&a.text, 13.5, p.text));
-                                    ui.label(txt(state::ago(a.at), 11.5, p.faint));
-                                });
-                            });
+            // under the bell, kept inside the window (372 = 340 content + margins)
+            let x = (self.bell.right() - 372.0).min(r.right() - 384.0).max(r.left() + 12.0);
+            let area = egui::Area::new(Id::new("notif")).order(egui::Order::Foreground).fixed_pos(pos2(x, self.bell.bottom().max(52.0) + 6.0)).show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.card)
+                    .corner_radius(p.r())
+                    .stroke(Stroke::new(1.0_f32, p.line))
+                    .inner_margin(Margin::same(16))
+                    .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(100) })
+                    .show(ui, |ui| {
+                        ui.set_width(340.0);
+                        ui.label(btxt("Notifications", 16.0, p.text));
+                        ui.add_space(6.0);
+                        if self.store.activity.is_empty() {
+                            ui.label(txt("You're all caught up.", 13.5, p.sub));
                         }
+                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            for a in self.store.activity.iter().take(30) {
+                                ui.horizontal(|ui| {
+                                    ui.label(txt(&a.glyph, 16.0, p.accent));
+                                    ui.vertical(|ui| {
+                                        ui.label(txt(&a.text, 13.5, p.text));
+                                        ui.label(txt(state::ago(a.at), 11.5, p.faint));
+                                    });
+                                });
+                            }
+                        });
                     });
-                });
             });
-            if ctx.input(|i| i.pointer.any_click()) && !area.response.contains_pointer() && !ctx.input(|i| i.pointer.hover_pos()).is_some_and(|h| h.y < 62.0 && h.x > r.right() - 260.0) {
+            if ctx.input(|i| i.pointer.any_click()) && !area.response.contains_pointer() && !ctx.input(|i| i.pointer.hover_pos()).is_some_and(|h| self.bell.contains(h)) {
                 self.notif_open = false;
             }
         }
@@ -1281,7 +1521,7 @@ impl App {
             self.last_watch = t;
             let before = self.store.live.painted.len();
             self.live_paint();
-            let added = self.store.live.painted.len() - before;
+            let added = self.store.live.painted.len().saturating_sub(before); // painting can also drop folders
             if added > 0 {
                 self.store.log(ph::FOLDERS, format!("Live folders painted {added} new folder(s)"));
                 self.store.save();
@@ -1356,6 +1596,7 @@ impl eframe::App for App {
         self.screenshot(ctx);
         self.background_jobs(ctx);
         self.take_drops(ctx);
+        self.drop_zones.clear(); // the page below registers this frame's target cards
         let r = ctx.screen_rect();
         if r.width() < 200.0 || r.height() < 200.0 {
             // minimized: nothing to draw (layout would get negative widths), but keep serving requests
@@ -1367,20 +1608,51 @@ impl eframe::App for App {
             }
             return;
         }
-        self.resize_edges(ctx);
         self.sidebar(ctx);
         self.topbar(ctx);
         if matches!(self.page, Page::FileTypes | Page::Windows | Page::Apps | Page::LiveFolders | Page::Profiles) {
             self.inspector(ctx);
         }
         let p = p();
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 32, right: 28, top: 26, bottom: 0 }))
-            .show(ctx, |ui| self.page_ui(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 32, right: 28, top: 26, bottom: 0 })).show(ctx, |ui| self.page_ui(ui));
         self.editor_ui(ctx);
+        self.drop_offer_ui(ctx);
         self.studio_apply_modal(ctx);
         self.pump_bridge(ctx);
         self.confirm_ui(ctx);
         self.overlays(ctx);
+        // last: the UI above has claimed its clicks (window buttons) before an edge press starts a resize
+        self.resize_edges(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icons_without_a_windows_icon_stop_the_repaint_loop() {
+        let ctx = egui::Context::default();
+        // one icon Windows can't give (None), one it can
+        let mut icons = Icons::with_loader(|s| match s {
+            Src::Path(p) if p == "missing" => None,
+            _ => Some(Rgba { w: 1, h: 1, px: vec![0, 0, 0, 255] }),
+        });
+        assert!(icons.get("a", &Src::Path("missing".into())).is_none());
+        assert!(icons.get("b", &Src::Path("ok".into())).is_none());
+        assert!(icons.pending());
+        let t0 = std::time::Instant::now();
+        while icons.pending() && t0.elapsed().as_secs() < 5 {
+            icons.pump(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!icons.pending(), "a None answer counts as answered");
+        assert!(icons.failed.contains("a") && icons.tex.contains_key("b"));
+        // asking again doesn't re-queue it; forget() lets it load again
+        icons.get("a", &Src::Path("missing".into()));
+        assert!(!icons.pending());
+        icons.forget("a");
+        icons.get("a", &Src::Path("missing".into()));
+        assert!(icons.pending());
     }
 }

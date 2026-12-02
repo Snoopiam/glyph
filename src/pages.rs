@@ -21,7 +21,7 @@ impl App {
                 theme::page_title(ui, ph::FOLDERS, "Live Folders", "Design one folder icon and paint every folder in the places you choose.");
                 ui.add_space(10.0);
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    ui.set_max_width(ui.available_width() - 16.0);
+                    ui.set_max_width((ui.available_width() - 16.0).max(0.0));
                     self.tab_live(ui);
                     ui.add_space(30.0);
                 });
@@ -45,7 +45,7 @@ impl App {
     fn overview(&mut self, ui: &mut Ui) {
         let p = p();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 4.0);
+            ui.set_width((ui.available_width() - 4.0).max(0.0));
             self.hero(ui);
             ui.add_space(22.0);
             let custom = self.store.changes.len();
@@ -58,7 +58,13 @@ impl App {
                     ph::SHIELD_CHECK,
                     "Icon Guard",
                     if self.store.settings.guard { custom.to_string() } else { "Off".into() },
-                    if !self.store.settings.guard { "Not watching".into() } else if self.guard_issues.is_empty() { "Watched · all good".into() } else { format!("{} need attention", self.guard_issues.len()) },
+                    if !self.store.settings.guard {
+                        "Not watching".into()
+                    } else if self.guard_issues.is_empty() {
+                        "Watched · all good".into()
+                    } else {
+                        format!("{} need attention", self.guard_issues.len())
+                    },
                     "nav.settings tab=guard",
                 ),
             ];
@@ -68,15 +74,18 @@ impl App {
                 for (c, (icon, title, big, sub, code)) in cols.iter_mut().zip(stats) {
                     let r = theme::card_frame().show(c, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let (ir, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-                            ui.painter().rect_filled(ir, CornerRadius::same(7), p.accent_soft);
-                            ui.painter().text(ir.center(), Align2::CENTER_CENTER, icon, f(15.0), p.accent);
-                            ui.label(txt(title, 13.5, p.sub));
+                        // columns lay out justified, which stretches a wrapped caption letter by letter
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.horizontal(|ui| {
+                                let (ir, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                                ui.painter().rect_filled(ir, CornerRadius::same(7), p.accent_soft);
+                                ui.painter().text(ir.center(), Align2::CENTER_CENTER, icon, f(15.0), p.accent);
+                                ui.label(txt(title, 13.5, p.sub));
+                            });
+                            ui.add_space(4.0);
+                            ui.label(btxt(big, 30.0, p.text));
+                            ui.label(txt(sub, 12.5, p.faint));
                         });
-                        ui.add_space(4.0);
-                        ui.label(btxt(big, 30.0, p.text));
-                        ui.label(txt(sub, 12.5, p.faint));
                     });
                     let resp = c.interact(r.response.rect, Id::new(("stat", title)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     if resp.hovered() {
@@ -91,6 +100,19 @@ impl App {
             ui.add_space(16.0);
             // two columns, 16px gap: Jump in + Recent icons (68%) | Health + Recent activity (32%)
             let gap = 16.0;
+            // small windows: one column (a 32% Health card is too narrow for its rows and buttons)
+            if ui.available_width() < 900.0 {
+                ui.spacing_mut().item_spacing.y = 16.0;
+                self.jump_cards(ui);
+                self.recent_card(ui);
+                self.status_card(ui);
+                self.activity_card(ui);
+                ui.add_space(24.0);
+                if let Some(code) = go {
+                    self.exec_ui(code, &ui.ctx().clone());
+                }
+                return;
+            }
             let left_w = ((ui.available_width() - gap) * 0.68).floor();
             let right_w = ui.available_width() - gap - left_w;
             ui.horizontal_top(|ui| {
@@ -132,9 +154,12 @@ impl App {
         let card_w = 252.0;
         let left = Rect::from_min_max(inner.min, pos2(inner.max.x - card_w - 24.0, inner.max.y));
         ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)), |ui| {
-            let badge = crate::brand::app_icon_texture(ui.ctx());
-            ui.add(egui::Image::new((badge.id(), vec2(112.0, 112.0))));
-            ui.add_space(18.0);
+            // the badge only when there's room: on a small window the buttons would run under the card
+            if left.width() >= 450.0 {
+                let badge = crate::brand::app_icon_texture(ui.ctx());
+                ui.add(egui::Image::new((badge.id(), vec2(112.0, 112.0))));
+                ui.add_space(18.0);
+            }
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(((left.height() - 118.0) / 2.0).max(0.0)); // title block (~118pt) on the banner's midline
@@ -207,7 +232,7 @@ impl App {
                     let ir = Rect::from_min_size(r.min + vec2(16.0, 21.0), vec2(42.0, 42.0));
                     c_painter.rect_filled(ir, CornerRadius::same(11), p.accent_soft);
                     c_painter.text(ir.center(), Align2::CENTER_CENTER, *icon, f(21.0), p.accent);
-                    c_painter.text(pos2(r.left() + 72.0, r.top() + 32.0), Align2::LEFT_CENTER, *title, theme::bf(15.0), p.text);
+                    c_painter.text(pos2(r.left() + 72.0, r.top() + 32.0), Align2::LEFT_CENTER, elide(title, ((r.width() - 96.0) / 7.6).max(5.0) as usize), theme::bf(15.0), p.text);
                     c_painter.text(pos2(r.left() + 72.0, r.top() + 54.0), Align2::LEFT_CENTER, elide(sub, ((r.width() - 90.0) / 6.6).max(8.0) as usize), f(12.5), p.sub);
                     c_painter.text(r.right_top() + vec2(-18.0, 18.0), Align2::CENTER_CENTER, ph::ARROW_UP_RIGHT, f(14.0), if hov { p.accent } else { p.faint });
                     if theme::code_hint(resp.on_hover_cursor(egui::CursorIcon::PointingHand), code).clicked() {
@@ -250,6 +275,7 @@ impl App {
                     let Some(it) = self.find(&id).cloned() else { continue };
                     let tex = self.item_tex(&it);
                     let (r, resp) = ui.allocate_exact_size(vec2(78.0, 78.0), Sense::click());
+                    self.drop_zones.push((r, id.clone()));
                     ui.painter().rect(r, p.rs(), if resp.hovered() { p.card_hi } else { p.side }, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
                     if let Some(t) = tex {
                         ui.painter().image(t, Rect::from_center_size(r.center() - vec2(0.0, 9.0), vec2(36.0, 36.0)), UV, Color32::WHITE);
@@ -283,13 +309,7 @@ impl App {
             });
             ui.add_space(4.0);
             if !self.guard_issues.is_empty() && status_row(ui, "Icon Guard", &format!("{} icons were changed back", self.guard_issues.len()), "Fix") {
-                for id in self.guard_issues.clone() {
-                    if let Some(c) = self.store.changes.get(&id).cloned() {
-                        let _ = winsys::apply(&c.target, &c.icon);
-                    }
-                }
-                self.guard_issues.clear();
-                self.toast("Icons fixed", false);
+                self.guard_fix();
             }
             if status_row(ui, "Icon cache", "Refresh it if an icon looks stuck", "Refresh") {
                 winsys::refresh_icon_cache();
@@ -325,6 +345,30 @@ impl App {
         });
     }
 
+    /// Icon Guard "Fix": re-apply each changed-back icon. Failures stay listed (and are reported)
+    /// instead of being cleared as if they'd worked.
+    pub fn guard_fix(&mut self) {
+        let issues = std::mem::take(&mut self.guard_issues);
+        let total = issues.len();
+        let mut failed: Vec<String> = vec![];
+        let mut first_err = None;
+        for id in issues {
+            // an icon no longer customised has nothing to restore
+            if let Some(c) = self.store.changes.get(&id).cloned() {
+                if let Err(e) = winsys::apply(&c.target, &c.icon) {
+                    first_err.get_or_insert(e);
+                    failed.push(id);
+                }
+            }
+        }
+        let bad = failed.len();
+        self.guard_issues = failed;
+        match first_err {
+            None => self.toast(format!("Fixed {total} icon{}", if total == 1 { "" } else { "s" }), false),
+            Some(e) => self.toast(format!("Fixed {} of {total}. {bad} couldn't be re-applied: {e}", total - bad), true),
+        }
+    }
+
     pub fn repair_shortcuts(&mut self) {
         let dirs: Vec<_> = crate::catalog::app_dirs().into_iter().map(|d| d.1).collect();
         let (fixed, failed) = winsys::repair_shortcuts(&dirs);
@@ -358,30 +402,32 @@ impl App {
         // toolbar: category tabs (column view shows them as the first column), filters, counts
         let mut labels: Vec<(String, Option<String>)> = vec![("All".into(), None)];
         labels.extend(cats.iter().map(|c| (c.to_string(), None)));
+        // the filters' width (status menu, counts, Add a program on Apps)
+        let right_w = if which == 2 { 600.0 } else { 430.0 };
+        // too narrow for the tabs beside the filters (small window, QuickLook open): filters get their
+        // own row and the tabs take the full width below, instead of a sliver that clips "Taskbar"
+        let stacked = view != 1 && ui.available_width() < right_w + 300.0;
+        let tab_strip = |ui: &mut Ui, tab: &mut usize| {
+            egui::ScrollArea::horizontal()
+                .id_salt(("cat_tabs", which))
+                .max_width((ui.available_width() - if stacked { 0.0 } else { right_w }).max(80.0))
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
+                    theme::tabs(ui, tab, &labels, &[]);
+                });
+        };
+        let mut tab = self.tabs[which];
         ui.horizontal(|ui| {
-            let right_w = if which == 2 { 600.0 } else { 430.0 };
-            if view != 1 {
-                let mut tab = self.tabs[which];
-                // more categories than room: the strip scrolls sideways instead of running under the filters
-                egui::ScrollArea::horizontal().id_salt(("cat_tabs", which)).max_width(ui.available_width() - right_w).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                    theme::tabs(ui, &mut tab, &labels, &[]);
-                });
-                self.tabs[which] = tab;
+            if view != 1 && !stacked {
+                tab_strip(ui, &mut tab);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                pill(ui, &format!("{custom} custom"), p.accent_soft, p.accent);
-                pill(ui, &format!("{total} items"), p.card_hi, p.sub);
-                let names = ["All statuses", "Custom", "Default", "Pending"];
-                egui::ComboBox::from_id_salt(("status", which)).selected_text(txt(names[self.status], 13.5, p.text)).width(124.0).show_ui(ui, |ui| {
-                    for (i, n) in names.iter().enumerate() {
-                        ui.selectable_value(&mut self.status, i, *n);
-                    }
-                });
-                if which == 2 && theme::button(ui, Kind::Secondary, ph::PLUS, "Add a program").clicked() {
-                    self.add_program();
-                }
-            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.items_filters(ui, which, custom, total));
         });
+        if stacked {
+            ui.add_space(6.0);
+            tab_strip(ui, &mut tab);
+        }
+        self.tabs[which] = tab;
         ui.add_space(10.0);
         let tab = self.tabs[which];
         let status = self.status;
@@ -499,6 +545,27 @@ impl App {
     }
 
     /// Column view's first column: All + categories with item counts.
+    /// Status menu, item / custom counts and (Apps) Add a program, laid out right to left.
+    fn items_filters(&mut self, ui: &mut Ui, which: usize, custom: usize, total: usize) {
+        let p = p();
+        // a right-to-left row wider than the column spills past its left edge and drags the whole
+        // page with it: on narrow columns drop the item count and shorten Add a program to "+"
+        let compact = ui.available_width() < if which == 2 { 470.0 } else { 340.0 };
+        pill(ui, &format!("{custom} custom"), p.accent_soft, p.accent);
+        if !compact {
+            pill(ui, &format!("{total} items"), p.card_hi, p.sub);
+        }
+        let names = ["All statuses", "Custom", "Default", "Pending"];
+        egui::ComboBox::from_id_salt(("status", which)).selected_text(txt(names[self.status], 13.5, p.text)).width(124.0).show_ui(ui, |ui| {
+            for (i, n) in names.iter().enumerate() {
+                ui.selectable_value(&mut self.status, i, *n);
+            }
+        });
+        if which == 2 && theme::button(ui, Kind::Secondary, ph::PLUS, if compact { "" } else { "Add a program" }).on_hover_text("Add a program").clicked() {
+            self.add_program();
+        }
+    }
+
     fn category_column(&mut self, ui: &mut Ui, which: usize, cats: &[&str]) {
         let p = p();
         let mut counts = vec![0usize; cats.len()];
@@ -541,6 +608,7 @@ impl App {
             for i in range {
                 let it = self.list(which)[idx[i]].clone();
                 let (r, resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
+                self.drop_zones.push((r.intersect(ui.clip_rect()), it.id.clone()));
                 let on = sel.as_deref() == Some(it.id.as_str());
                 let inner = r.shrink2(vec2(0.0, 1.5));
                 if on {
@@ -593,6 +661,7 @@ impl App {
                     let it = self.list(which)[ix].clone();
                     let cr = Rect::from_min_size(pos2(rr.left() + c as f32 * cw, rr.top()), vec2(cw, row_h));
                     let resp = ui.interact(cr.shrink(3.0), Id::new(("cell", &it.id)), Sense::click());
+                    self.drop_zones.push((cr.shrink(3.0).intersect(ui.clip_rect()), it.id.clone()));
                     let on = sel.as_deref() == Some(it.id.as_str());
                     let hov = resp.hovered();
                     let bs = isz + 26.0;
@@ -687,11 +756,7 @@ impl App {
         let ok = if exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
             std::fs::copy(&exe, &dst).is_ok()
         } else {
-            let ps = format!(
-                "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Save()",
-                dst.display().to_string().replace('\'', "''"),
-                exe.display().to_string().replace('\'', "''")
-            );
+            let ps = format!("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Save()", dst.display().to_string().replace('\'', "''"), exe.display().to_string().replace('\'', "''"));
             std::process::Command::new("powershell").args(["-NoProfile", "-Command", &ps]).status().is_ok_and(|s| s.success())
         };
         if ok {
@@ -712,22 +777,36 @@ impl App {
 
     fn profiles(&mut self, ui: &mut Ui) {
         let p = p();
+        // the title and three buttons need ~620pt; narrower, the buttons drop to their own row
+        // (right to left over the title they'd draw on top of it)
+        let narrow = ui.available_width() < 620.0;
+        let (mut new, mut file, mut pack) = (false, false, false);
+        let mut buttons = |ui: &mut Ui| {
+            new = theme::button(ui, Kind::Secondary, ph::PLUS, "New profile").clicked();
+            file = theme::button(ui, Kind::Secondary, ph::FILE_ARROW_DOWN, "Import file").on_hover_text("A profile exported from Glyph (.json)").clicked();
+            pack = theme::button(ui, Kind::Secondary, ph::PACKAGE, "Import pack").on_hover_text("A folder of .ico or .png files named after what they replace, e.g. pdf.ico, Recycle Bin (Empty).png").clicked();
+        };
         ui.horizontal(|ui| {
             theme::icon_box(ui, ph::BOOKMARK_SIMPLE, 40.0);
             ui.add_space(6.0);
             ui.label(btxt("Profiles", 28.0, p.text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::button(ui, Kind::Secondary, ph::PLUS, "New profile").clicked() {
-                    self.new_profile = Some((None, format!("My look {}", self.store.profiles.len() + 1)));
-                }
-                if theme::button(ui, Kind::Secondary, ph::FILE_ARROW_DOWN, "Import file").on_hover_text("A profile exported from Glyph (.json)").clicked() {
-                    self.import_profile_file();
-                }
-                if theme::button(ui, Kind::Secondary, ph::PACKAGE, "Import pack").on_hover_text("A folder of .ico or .png files named after what they replace, e.g. pdf.ico, Recycle Bin (Empty).png").clicked() {
-                    self.import_pack();
-                }
-            });
+            if !narrow {
+                ui.with_layout(Layout::right_to_left(Align::Center), &mut buttons);
+            }
         });
+        if narrow {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(&mut buttons);
+        }
+        if new {
+            self.new_profile = Some((None, format!("My look {}", self.store.profiles.len() + 1)));
+        }
+        if file {
+            self.import_profile_file();
+        }
+        if pack {
+            self.import_pack();
+        }
         ui.add_space(18.0);
         if self.new_profile.is_some() {
             let mut save = false;
@@ -956,10 +1035,12 @@ fn status_row(ui: &mut Ui, title: &str, desc: &str, btn: &str) -> bool {
     let mut clicked = false;
     ui.add_space(4.0);
     ui.horizontal(|ui| {
+        // text gets what the button leaves, and wraps there instead of running under it
+        let text_w = (ui.available_width() - 96.0).max(90.0);
         ui.vertical(|ui| {
-            ui.set_max_width(170.0);
+            ui.set_max_width(text_w);
             ui.label(btxt(title, 14.5, p.text));
-            ui.label(txt(desc, 12.5, p.sub));
+            ui.add(egui::Label::new(txt(desc, 12.5, p.sub)).wrap());
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             clicked = theme::button(ui, Kind::Primary, "", btn).clicked();

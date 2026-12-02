@@ -15,14 +15,11 @@ impl App {
         theme::page_title(ui, ph::GEAR_SIX, "Settings", &format!("Make {} work your way.", self.store.personal.name));
         ui.add_space(18.0);
         let labels: Vec<(String, Option<String>)> = SET_TABS.iter().map(|t| (t.to_string(), None)).collect();
-        let codes: Vec<String> = ["preferences", "personalize", "guard", "live", "troubleshoot", "backup", "ai", "about"].iter().map(|t| format!("nav.settings tab={t}")).collect();
-        theme::tabs(ui, &mut self.set_tab, &labels, &codes);
-        if self.set_tab == 3 {
-            // Live Folders is its own page now (Targets › Live Folders)
-            self.page = crate::app::Page::LiveFolders;
-            self.set_tab = 0;
-            return;
-        }
+        let codes: Vec<String> = ["preferences", "personalize", "guard", "troubleshoot", "backup", "ai", "about"].iter().map(|t| format!("nav.settings tab={t}")).collect();
+        // seven tabs need ~580pt: on a small window the strip scrolls sideways instead of clipping "About"
+        egui::ScrollArea::horizontal().id_salt("set_tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
+            theme::tabs(ui, &mut self.set_tab, &labels, &codes);
+        });
         ui.add_space(4.0);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.set_max_width((ui.available_width() - 330.0).max(640.0));
@@ -30,10 +27,9 @@ impl App {
                 0 => self.tab_prefs(ui),
                 1 => self.tab_personalize(ui),
                 2 => self.tab_guard(ui),
-                3 => self.tab_live(ui),
-                4 => self.tab_troubleshoot(ui),
-                5 => self.tab_backup(ui),
-                6 => self.tab_ai(ui),
+                3 => self.tab_troubleshoot(ui),
+                4 => self.tab_backup(ui),
+                5 => self.tab_ai(ui),
                 _ => self.tab_about(ui),
             }
             ui.add_space(30.0);
@@ -140,7 +136,10 @@ impl App {
                     }
                     let input = &mut self.ai_key_input[k];
                     let can = !input.trim().is_empty();
-                    if ui.add_enabled(can, egui::Button::new(btxt(format!("{}  Save", ph::LOCK_KEY), 13.5, if can { p.on_accent } else { p.faint })).fill(if can { p.accent } else { p.card_hi }).min_size(vec2(84.0, 32.0))).clicked() {
+                    if ui
+                        .add_enabled(can, egui::Button::new(btxt(format!("{}  Save", ph::LOCK_KEY), 13.5, if can { p.on_accent } else { p.faint })).fill(if can { p.accent } else { p.card_hi }).min_size(vec2(84.0, 32.0)))
+                        .clicked()
+                    {
                         match winsys::cred_set(e.key_target().unwrap_or_default(), input.trim()) {
                             Ok(()) => {
                                 let t = input.trim();
@@ -207,7 +206,11 @@ impl App {
             row(ui, "Let assistants apply changes without asking", "Off: Glyph asks you before an assistant or link changes any icon or folder.", |ui| {
                 *dirty |= toggle(ui, &mut s.ai_autoapprove).changed();
             });
-            let (status, col) = if self.bridge_on { (format!("Listening on 127.0.0.1:{} (this PC only, token protected)", crate::bridge::PORT), p.ok) } else { ("Off: another copy of Glyph already has it, or this is a test run".to_string(), p.warn) };
+            let (status, col) = if self.bridge_on {
+                (format!("Listening on 127.0.0.1:{} (this PC only, token protected)", crate::bridge::PORT), p.ok)
+            } else {
+                ("Off: another copy of Glyph already has it, or this is a test run".to_string(), p.warn)
+            };
             row(ui, "Assistant bridge", &status, |ui| {
                 ui.label(txt(ph::CIRCLE, 12.0, col));
             });
@@ -392,7 +395,8 @@ impl App {
                 ui.painter().image(tex, r, UV, Color32::WHITE);
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
-                    ui.set_max_width(ui.available_width() - 80.0);
+                    // never negative: egui panics on a negative width (a narrow window crashed this page)
+                    ui.set_max_width((ui.available_width() - 80.0).max(120.0));
                     ui.add_space(10.0);
                     ui.label(btxt("Your own folder design, with a live preview", 17.0, p.text));
                     ui.label(txt("Folders in the places below get your design. New folders get it too while Glyph is open.", 14.0, p.sub));

@@ -92,11 +92,7 @@ pub struct Net(ureq::Agent);
 impl Net {
     pub fn new() -> Net {
         use ureq::tls::{TlsConfig, TlsProvider};
-        let cfg = ureq::Agent::config_builder()
-            .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
-            .timeout_global(Some(Duration::from_secs(240)))
-            .http_status_as_error(false)
-            .build();
+        let cfg = ureq::Agent::config_builder().tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build()).timeout_global(Some(Duration::from_secs(240))).http_status_as_error(false).build();
         Net(cfg.into())
     }
 }
@@ -241,13 +237,8 @@ impl IconStylizerProvider for OpenAi {
     fn stylize(&self, src: &RgbaImage, req: &StyleRequest) -> Result<RgbaImage, String> {
         let prompt = style_prompt(req.style, &req.prompt, req.strength);
         let img = png(src);
-        let (ct, body) = multipart(&[
-            ("model", Part::Text("gpt-image-1")),
-            ("prompt", Part::Text(&prompt)),
-            ("size", Part::Text("1024x1024")),
-            ("background", Part::Text("transparent")),
-            ("image", Part::File("artboard.png", &img)),
-        ]);
+        let (ct, body) =
+            multipart(&[("model", Part::Text("gpt-image-1")), ("prompt", Part::Text(&prompt)), ("size", Part::Text("1024x1024")), ("background", Part::Text("transparent")), ("image", Part::File("artboard.png", &img))]);
         let r = self.http.send("https://api.openai.com/v1/images/edits", &[("Authorization", format!("Bearer {}", self.key))], Some((&ct, body)))?;
         let v = json_of(r, "OpenAI")?;
         let b64 = v.pointer("/data/0/b64_json").and_then(Value::as_str).ok_or("OpenAI returned no image")?;
@@ -409,19 +400,13 @@ impl IconStylizerProvider for Comfy {
 
 /// The provider for an engine, or a short reason it isn't ready yet (missing key, bad workflow).
 pub fn provider(engine: Engine, cfg: &Config, key: impl Fn(&str) -> Option<String>, http: Arc<dyn Http>) -> Result<Arc<dyn IconStylizerProvider>, String> {
-    let need_key = |e: Engine| -> Result<String, String> {
-        key(e.key_target().unwrap_or_default()).filter(|k| !k.trim().is_empty()).ok_or_else(|| format!("{} needs an API key.", e.name()))
-    };
+    let need_key = |e: Engine| -> Result<String, String> { key(e.key_target().unwrap_or_default()).filter(|k| !k.trim().is_empty()).ok_or_else(|| format!("{} needs an API key.", e.name())) };
     Ok(match engine {
         Engine::Local => Arc::new(LocalShader),
         Engine::OpenAI => Arc::new(OpenAi { key: need_key(engine)?, http }),
         Engine::Fal => Arc::new(Fal { key: need_key(engine)?, http }),
         Engine::Comfy => {
-            let workflow = if cfg.comfy_workflow.trim().is_empty() {
-                None
-            } else {
-                Some(std::fs::read_to_string(&cfg.comfy_workflow).map_err(|e| format!("Couldn't read the ComfyUI workflow: {e}"))?)
-            };
+            let workflow = if cfg.comfy_workflow.trim().is_empty() { None } else { Some(std::fs::read_to_string(&cfg.comfy_workflow).map_err(|e| format!("Couldn't read the ComfyUI workflow: {e}"))?) };
             Arc::new(Comfy { url: cfg.comfy_url.clone(), workflow, http, poll: Duration::from_millis(800), timeout: Duration::from_secs(300) })
         }
     })
@@ -474,7 +459,7 @@ mod tests {
         png(&RgbaImage::from_pixel(32, 32, image::Rgba([200, 30, 30, 255])))
     }
     fn req() -> StyleRequest {
-        StyleRequest { style: Style::Glass, strength: 0.75, accent: [10, 132, 255], prompt: "ocean night".into(), seed: 7 }
+        StyleRequest { style: Style::Glass, strength: 0.75, accent: [10, 132, 255], prompt: "ocean night".into(), seed: 7, mono: false }
     }
     fn red(im: &RgbaImage) -> bool {
         let p = im.get_pixel(32, 32).0;

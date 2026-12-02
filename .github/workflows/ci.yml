@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+
+      - name: Test
+        run: cargo test --target x86_64-pc-windows-msvc
+
+  # the installer script only compiles in Inno Setup: build it from debug binaries so a broken
+  # glyph.iss fails here, not at release time
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build glyph.exe and glyph-mcp.exe
+        run: cargo build --target x86_64-pc-windows-msvc --bins
+
+      - name: Compile installer/glyph.iss
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = (Resolve-Path "target/x86_64-pc-windows-msvc/debug").Path
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $dist = (Resolve-Path dist).Path
+          $p = Start-Process "$bin/glyph.exe" -ArgumentList "--export-icon", "$dist\glyph.ico" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "icon export failed" }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc /Qp "/DAppVersion=0.0.0-ci" "/DBinDir=$bin" "/DIconFile=$dist\glyph.ico" "/DOutDir=$dist" installer/glyph.iss
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed" }

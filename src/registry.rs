@@ -31,11 +31,17 @@ const SCOPE: Arg = ("scope", "Which artboards: focused (default), selected or al
 const ARTBOARD: Arg = ("artboard", "Artboard index from editor.list (default: the focused one)", false, Kind::Num(0.0, 11.0));
 const VIEWS: &[&str] = &["overview", "editor", "settings", "windows", "apps", "files", "live", "profiles"];
 const STYLES: &[&str] = &["glass", "mesh", "skeuo", "neu", "line"];
+// "live" stays accepted for old links: it opens the Live Folders page (no longer a Settings tab)
 const TABS: &[&str] = &["preferences", "personalize", "guard", "live", "troubleshoot", "backup", "ai", "about"];
 
 pub const ACTIONS: &[Def] = &[
     // navigation
-    Def { code: "nav.open", title: "Open a view, optionally with a target selected in QuickLook", args: &[("view", "Which view", true, Kind::Choice(VIEWS)), ("item", "Target id to select (windows, apps, files views)", false, Kind::Text), ("tab", "Settings tab", false, Kind::Choice(TABS))], mutating: false },
+    Def {
+        code: "nav.open",
+        title: "Open a view, optionally with a target selected in QuickLook",
+        args: &[("view", "Which view", true, Kind::Choice(VIEWS)), ("item", "Target id to select (windows, apps, files views)", false, Kind::Text), ("tab", "Settings tab", false, Kind::Choice(TABS))],
+        mutating: false,
+    },
     Def { code: "nav.overview", title: "Go to Overview", args: &[], mutating: false },
     Def { code: "nav.files", title: "Go to File Types", args: &[], mutating: false },
     Def { code: "nav.windows", title: "Go to Windows icons", args: &[], mutating: false },
@@ -51,7 +57,12 @@ pub const ACTIONS: &[Def] = &[
     Def {
         code: "targets.list",
         title: "List icons you can change (file types, Windows icons, apps)",
-        args: &[("kind", "Which list (default all)", false, Kind::Choice(&["files", "windows", "apps", "all"])), ("query", "Filter by name", false, Kind::Text), ("custom", "Only customized ones", false, Kind::Bool), ("limit", "Max results (default 50)", false, Kind::Num(1.0, 500.0))],
+        args: &[
+            ("kind", "Which list (default all)", false, Kind::Choice(&["files", "windows", "apps", "all"])),
+            ("query", "Filter by name", false, Kind::Text),
+            ("custom", "Only customized ones", false, Kind::Bool),
+            ("limit", "Max results (default 50)", false, Kind::Num(1.0, 500.0)),
+        ],
         mutating: false,
     },
     Def { code: "icons.custom", title: "List icons that are currently customized", args: &[], mutating: false },
@@ -84,6 +95,9 @@ pub const ACTIONS: &[Def] = &[
             ("radius", "Corner radius", false, Kind::Num(0.0, 1.0)),
             ("squircle", "Squircle mask", false, Kind::Bool),
             ("remove_bg", "Remove a solid background", false, Kind::Bool),
+            ("bg_mode", "Background removal: off, corners or global", false, Kind::Text),
+            ("bg_tolerance", "Background colour tolerance", false, Kind::Num(0.0, 1.0)),
+            ("bg_feather", "Background edge feather", false, Kind::Num(0.0, 1.0)),
             ("shadow", "Drop shadow", false, Kind::Num(0.0, 1.0)),
             ("tint", "Accent tint strength", false, Kind::Num(0.0, 1.0)),
             ("accent", "Accent colour like #0a84ff", false, Kind::Text),
@@ -340,9 +354,7 @@ fn decode(s: &str) -> String {
 }
 
 fn encode(s: &str) -> String {
-    s.bytes()
-        .map(|c| if c.is_ascii_alphanumeric() || b"-_.~:".contains(&c) { (c as char).to_string() } else { format!("%{c:02X}") })
-        .collect()
+    s.bytes().map(|c| if c.is_ascii_alphanumeric() || b"-_.~:".contains(&c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect()
 }
 
 pub fn base64(data: &[u8]) -> String {

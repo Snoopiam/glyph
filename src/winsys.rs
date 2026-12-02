@@ -5,27 +5,16 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
-};
+use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ};
 use windows::Win32::Storage::FileSystem::{
-    GetFileAttributesW, SetFileAttributesW,FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
-    FILE_FLAGS_AND_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
+    GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
 };
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, STGM_READ, STGM_READWRITE,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ, STGM_READWRITE};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    ExtractIconExW, IShellLinkW, SHChangeNotify, SHDefExtractIconW, SHGetFileInfoW,
-    SHGetImageList, SHGetStockIconInfo, SHParseDisplayName, ShellLink, SHCNE_ASSOCCHANGED,
-    SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW, SHFILEINFOW, SHGFI_FLAGS,
-    SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_JUMBO,
-    SHSTOCKICONID, SHSTOCKICONINFO,
+    ExtractIconExW, IShellLinkW, SHChangeNotify, SHDefExtractIconW, SHGetFileInfoW, SHGetImageList, SHGetStockIconInfo, SHParseDisplayName, ShellLink, SHCNE_ASSOCCHANGED, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_IDLIST,
+    SHCNF_PATHW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_JUMBO, SHSTOCKICONID, SHSTOCKICONINFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, REG_SZ};
@@ -69,17 +58,33 @@ pub fn split_loc(loc: &str) -> (String, i32) {
     (expand(loc), 0)
 }
 
+/// `%SystemRoot%`-style variables expanded the way Windows does (Win32 ExpandEnvironmentStringsW:
+/// unknown names stay as written, later ones still expand).
 pub fn expand(s: &str) -> String {
-    let mut out = s.to_string();
-    while let Some(a) = out.find('%') {
-        let Some(b) = out[a + 1..].find('%') else { break };
-        let name = &out[a + 1..a + 1 + b];
-        match std::env::var(name) {
-            Ok(v) => out.replace_range(a..a + 2 + b, &v),
-            Err(_) => break,
-        }
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    if !s.contains('%') {
+        return s.to_string();
     }
-    out
+    let src = wide(s);
+    let src = PCWSTR(src.as_ptr());
+    // first call reports the size needed (in u16s, with the terminator)
+    let need = unsafe { ExpandEnvironmentStringsW(src, None) } as usize;
+    if need == 0 {
+        return s.to_string();
+    }
+    let mut buf = vec![0u16; need];
+    let got = unsafe { ExpandEnvironmentStringsW(src, Some(&mut buf)) } as usize;
+    if got == 0 || got > buf.len() {
+        return s.to_string();
+    }
+    String::from_utf16_lossy(&buf[..got - 1])
+}
+
+/// A shortcut's icon location whose file is gone (after expanding environment variables, so a
+/// valid `%SystemRoot%\...` icon is never taken for missing). Empty = the target's own icon.
+pub fn icon_file_missing(loc: &str) -> bool {
+    let (file, _) = split_loc(loc);
+    !file.is_empty() && !Path::new(&file).exists()
 }
 
 pub fn load_icon(src: &Src) -> Option<Rgba> {
@@ -116,13 +121,7 @@ fn load_icon_sized(src: &Src, jumbo: bool) -> Option<Rgba> {
                 let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
                 SHParseDisplayName(&HSTRING::from(name.as_str()), None, &mut pidl, 0, None).ok()?;
                 let mut info = SHFILEINFOW::default();
-                let r = SHGetFileInfoW(
-                    PCWSTR(pidl as *const u16),
-                    FILE_FLAGS_AND_ATTRIBUTES(0),
-                    Some(&mut info),
-                    std::mem::size_of::<SHFILEINFOW>() as u32,
-                    SHGFI_PIDL | SHGFI_SYSICONINDEX,
-                );
+                let r = SHGetFileInfoW(PCWSTR(pidl as *const u16), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_PIDL | SHGFI_SYSICONINDEX);
                 CoTaskMemFree(Some(pidl as *const _));
                 (r != 0).then_some(info.iIcon)
             }
@@ -147,13 +146,7 @@ fn load_icon_sized(src: &Src, jumbo: bool) -> Option<Rgba> {
 
 unsafe fn sys_index(path: &[u16], attr: FILE_FLAGS_AND_ATTRIBUTES, extra: SHGFI_FLAGS) -> Option<i32> {
     let mut info = SHFILEINFOW::default();
-    let r = SHGetFileInfoW(
-        PCWSTR(path.as_ptr()),
-        attr,
-        Some(&mut info),
-        std::mem::size_of::<SHFILEINFOW>() as u32,
-        SHGFI_SYSICONINDEX | extra,
-    );
+    let r = SHGetFileInfoW(PCWSTR(path.as_ptr()), attr, Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | extra);
     (r != 0).then_some(info.iIcon)
 }
 
@@ -177,15 +170,7 @@ unsafe fn hicon_to_rgba(h: HICON) -> Option<Rgba> {
     let (w, hgt) = (bm.bmWidth.max(1) as usize, bm.bmHeight.max(1) as usize);
     let dc = CreateCompatibleDC(None);
     let mut bi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w as i32,
-            biHeight: -(hgt as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
+        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(hgt as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
         ..Default::default()
     };
     let mut px = vec![0u8; w * hgt * 4];
@@ -261,7 +246,8 @@ pub fn apply(t: &Target, icon: &str) -> Result<Backup, String> {
             let created = r.open_subkey(path).is_err();
             let (k, _) = r.create_subkey(path).map_err(err)?;
             let prev = k.get_raw_value(value).ok().and_then(|v| reg_str(&v));
-            reg_write(&k, value, icon, false).map_err(err)?;
+            // a %SystemRoot%-style path must stay REG_EXPAND_SZ or Windows reads it literally
+            reg_write(&k, value, icon, icon.contains('%')).map_err(err)?;
             Backup { expand: prev.as_ref().is_some_and(|p| p.1), prev: prev.map(|p| p.0), created }
         }
         Target::Lnk(p) => {
@@ -320,9 +306,7 @@ pub fn restore(t: &Target, b: &Backup) -> Result<(), String> {
 /// The icon location currently set for a target, if any.
 pub fn read(t: &Target) -> Option<String> {
     match t {
-        Target::Reg { hklm, path, value } => {
-            root(*hklm).open_subkey(path).ok()?.get_raw_value(value).ok().and_then(|v| reg_str(&v)).map(|v| v.0)
-        }
+        Target::Reg { hklm, path, value } => root(*hklm).open_subkey(path).ok()?.get_raw_value(value).ok().and_then(|v| reg_str(&v)).map(|v| v.0),
         Target::Lnk(p) => lnk_icon(p),
         Target::Folder(d) => ini_get(&ini_read(d).0, "IconResource"),
     }
@@ -333,9 +317,13 @@ fn notify(t: &Target) {
         match t {
             Target::Reg { .. } => SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None),
             Target::Lnk(p) | Target::Folder(p) => {
+                // the item itself, then the folder showing it: Explorer redraws a replaced shortcut
+                // (or folder) icon in its parent window only when told the parent changed
                 let w = wide(p);
                 SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, Some(w.as_ptr() as *const _), None);
-                SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, Some(w.as_ptr() as *const _), None);
+                let parent = Path::new(p).parent().map(|d| d.to_string_lossy().to_string()).filter(|d| !d.is_empty()).unwrap_or_else(|| p.clone());
+                let wp = wide(&parent);
+                SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, Some(wp.as_ptr() as *const _), None);
             }
         }
     }
@@ -345,41 +333,23 @@ fn notify(t: &Target) {
 pub fn filetype_target(ext: &str) -> Target {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let hkcr = RegKey::predef(HKEY_CLASSES_ROOT);
-    let choice = hkcu
-        .open_subkey(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice"))
-        .and_then(|k| k.get_value::<String, _>("ProgId"))
-        .ok();
-    let progid = choice
-        .or_else(|| hkcr.open_subkey(ext).and_then(|k| k.get_value::<String, _>("")).ok())
-        .filter(|s| !s.is_empty() && hkcr.open_subkey(s).is_ok());
+    let choice = hkcu.open_subkey(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice")).and_then(|k| k.get_value::<String, _>("ProgId")).ok();
+    let progid = choice.or_else(|| hkcr.open_subkey(ext).and_then(|k| k.get_value::<String, _>("")).ok()).filter(|s| !s.is_empty() && hkcr.open_subkey(s).is_ok());
     let key = progid.unwrap_or_else(|| ext.to_string());
     Target::Reg { hklm: false, path: format!(r"Software\Classes\{key}\DefaultIcon"), value: String::new() }
 }
 
 pub fn clsid_target(clsid: &str, value: &str) -> Target {
-    Target::Reg {
-        hklm: false,
-        path: format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{clsid}\DefaultIcon"),
-        value: value.into(),
-    }
+    Target::Reg { hklm: false, path: format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{clsid}\DefaultIcon"), value: value.into() }
 }
 
 pub fn shell_icon_target(index: u32) -> Target {
-    Target::Reg {
-        hklm: true,
-        path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons".into(),
-        value: index.to_string(),
-    }
+    Target::Reg { hklm: true, path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons".into(), value: index.to_string() }
 }
 
 /// Every extension Windows knows about (HKEY_CLASSES_ROOT\.xxx).
 pub fn known_extensions() -> Vec<String> {
-    RegKey::predef(HKEY_CLASSES_ROOT)
-        .enum_keys()
-        .filter_map(Result::ok)
-        .filter(|k| k.starts_with('.') && k.len() > 1 && !k.contains(' '))
-        .map(|k| k.to_lowercase())
-        .collect()
+    RegKey::predef(HKEY_CLASSES_ROOT).enum_keys().filter_map(Result::ok).filter(|k| k.starts_with('.') && k.len() > 1 && !k.contains(' ')).map(|k| k.to_lowercase()).collect()
 }
 
 // ---------------------------------------------------------------- shortcuts
@@ -403,7 +373,6 @@ pub fn lnk_icon(path: &str) -> Option<String> {
     }
 }
 
-
 fn lnk_set_icon(path: &str, icon: &str, idx: i32) -> windows::core::Result<()> {
     unsafe {
         let (sl, pf) = lnk_open(path, STGM_READWRITE)?;
@@ -420,8 +389,7 @@ pub fn repair_shortcuts(dirs: &[PathBuf]) -> (usize, usize) {
         for l in find_links(d) {
             let p = l.to_string_lossy().to_string();
             if let Some(loc) = lnk_icon(&p) {
-                let (file, _) = split_loc(&loc);
-                if !file.is_empty() && !Path::new(&file).exists() {
+                if icon_file_missing(&loc) {
                     if lnk_set_icon(&p, "", 0).is_ok() {
                         fixed += 1;
                     } else {
@@ -713,11 +681,33 @@ pub fn needs_admin(msg: &str) -> bool {
     msg.contains("administrator rights")
 }
 
-static DROPS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+/// Files dropped from Explorer, and where (client pixels) the last drop landed.
+type Drops = (Vec<PathBuf>, Option<(i32, i32)>);
+static DROPS: std::sync::Mutex<Drops> = std::sync::Mutex::new((Vec::new(), None));
 static WAKE: std::sync::OnceLock<eframe::egui::Context> = std::sync::OnceLock::new();
+/// Glyph's main window, once the drop hook found it.
+static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-/// Files dropped from Explorer since the last call.
-pub fn take_drops() -> Vec<PathBuf> {
+/// The mouse cursor in Glyph's window client pixels. OLE drops (the path winit uses) carry no
+/// position and egui stops tracking the pointer during an OS drag, so a drop is placed by asking
+/// Windows where the cursor is when the drop is handled.
+pub fn cursor_in_window() -> Option<(i32, i32)> {
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let h = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if h == 0 {
+        return None;
+    }
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    unsafe {
+        GetCursorPos(&mut pt).ok()?;
+        ScreenToClient(HWND(h as *mut _), &mut pt).as_bool().then_some((pt.x, pt.y))
+    }
+}
+
+/// Files dropped from Explorer since the last call, with the drop point in window client pixels
+/// (egui's own pointer position is stale after an OS drag).
+pub fn take_drops() -> Drops {
     std::mem::take(&mut *DROPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -730,9 +720,7 @@ pub fn hook_drops(ctx: &eframe::egui::Context) -> bool {
     use windows::Win32::System::Ole::RevokeDragDrop;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Shell::{DragAcceptFiles, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        ChangeWindowMessageFilterEx, EnumThreadWindows, GetWindow, IsWindowVisible, GW_OWNER, MSGFLT_ALLOW, WM_COPYDATA, WM_DROPFILES,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{ChangeWindowMessageFilterEx, EnumThreadWindows, GetWindow, IsWindowVisible, GW_OWNER, MSGFLT_ALLOW, WM_COPYDATA, WM_DROPFILES};
     unsafe extern "system" fn find(h: HWND, out: LPARAM) -> BOOL {
         if IsWindowVisible(h).as_bool() && GetWindow(h, GW_OWNER).is_err() {
             *(out.0 as *mut HWND) = h;
@@ -752,12 +740,13 @@ pub fn hook_drops(ctx: &eframe::egui::Context) -> bool {
             let _ = ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None);
         }
         let _ = WAKE.set(ctx.clone());
+        MAIN_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
         SetWindowSubclass(hwnd, Some(drop_proc), 0x6C79, 0).as_bool()
     }
 }
 
 unsafe extern "system" fn drop_proc(h: HWND, msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM, _: usize, _: usize) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::UI::Shell::{DefSubclassProc, DragFinish, DragQueryFileW, HDROP};
+    use windows::Win32::UI::Shell::{DefSubclassProc, DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES {
         let hd = HDROP(wp.0 as *mut _);
         let n = DragQueryFileW(hd, u32::MAX, None);
@@ -767,8 +756,12 @@ unsafe extern "system" fn drop_proc(h: HWND, msg: u32, wp: windows::Win32::Found
             let len = DragQueryFileW(hd, i, Some(&mut buf)) as usize;
             got.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
         }
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        let at = DragQueryPoint(hd, &mut pt).as_bool().then_some((pt.x, pt.y));
         DragFinish(hd);
-        DROPS.lock().unwrap_or_else(|e| e.into_inner()).extend(got);
+        let mut d = DROPS.lock().unwrap_or_else(|e| e.into_inner());
+        d.0.extend(got);
+        d.1 = at.or(d.1);
         if let Some(c) = WAKE.get() {
             c.request_repaint();
         }
@@ -839,7 +832,7 @@ mod tests {
         // 1. a styled icon from the built-in folder art
         let before = iconedit::preprocess(&crate::folderart::render(&Default::default(), 256), &Prep { squircle: true, shadow: 0.5, ..Default::default() });
         let small = image::imageops::resize(&before, 256, 256, image::imageops::FilterType::Lanczos3);
-        let styled = LocalShader.stylize(&small, &StyleRequest { style: Style::Glass, strength: 0.8, accent: [10, 132, 255], prompt: String::new(), seed: 7 }).unwrap();
+        let styled = LocalShader.stylize(&small, &StyleRequest { style: Style::Glass, strength: 0.8, accent: [10, 132, 255], prompt: String::new(), seed: 7, mono: false }).unwrap();
         let ico = root.join("styled.ico");
         iconedit::export_ico(&iconedit::finish(&styled, &Prep { shadow: 0.5, ..Default::default() }), &ico).unwrap();
         // 2. the .ico is real and multi-size
@@ -902,5 +895,23 @@ mod tests {
         cred_clear(&t).unwrap();
         assert_eq!(cred_get(&t), None);
         cred_clear(&t).unwrap(); // clearing twice is fine
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    #[test]
+    fn env_vars_expand_like_windows_and_valid_shortcut_icons_count_as_present() {
+        let root = std::env::var("SystemRoot").unwrap();
+        assert_eq!(expand(r"%SystemRoot%\System32"), format!(r"{root}\System32"));
+        // an unknown name stays as written, and later variables still expand (the old loop stopped)
+        assert_eq!(expand("%GLYPH_NO_SUCH_VAR%;%SystemRoot%"), format!("%GLYPH_NO_SUCH_VAR%;{root}"));
+        assert_eq!(expand("plain"), "plain");
+        // Shortcut repair: an env-var icon that exists is kept; a gone file is flagged
+        assert!(!icon_file_missing(r"%SystemRoot%\System32\shell32.dll,3"));
+        assert!(icon_file_missing(r"C:\glyph-definitely-missing\x.ico,0"));
+        assert!(!icon_file_missing(""), "no icon file = the target's own icon, nothing to repair");
     }
 }

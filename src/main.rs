@@ -55,21 +55,26 @@ fn main() -> eframe::Result<()> {
     // glyph:// links and Explorer's "Edit with Glyph": hand to the running app, or start it
     // with the command queued
     let link = arg("--uri").map(|u| actions::Cmd::parse(&u)).or_else(|| arg("--edit").map(|p| Ok(actions::Cmd::new("editor.load").with("path", p))));
+    // a link that doesn't parse still opens Glyph, which says what was wrong (not silently dropped)
     let startup = match link {
         Some(Ok(cmd)) => match bridge::call(&cmd) {
             Ok(_) => std::process::exit(0),
-            Err(_) => Some(cmd),
+            Err(_) => Some(Ok(cmd)),
         },
-        _ => None,
+        Some(Err(e)) => Some(Err(e)),
+        None => None,
     };
 
     let icon = brand::app_icon(64);
-    let mut vp = egui::ViewportBuilder::default()
-        .with_title(brand::TITLE)
-        .with_inner_size([1440.0, 900.0])
-        .with_min_inner_size([980.0, 640.0])
-        .with_decorations(false)
-        .with_icon(egui::IconData { rgba: icon.into_raw(), width: 64, height: 64 });
+    let mut vp = egui::ViewportBuilder::default().with_title(brand::TITLE).with_inner_size([1440.0, 900.0]).with_min_inner_size([980.0, 640.0]).with_decorations(false).with_icon(egui::IconData {
+        rgba: icon.into_raw(),
+        width: 64,
+        height: 64,
+    });
+    // layout checks: `--size 1024x700` opens the window at that inner size
+    if let Some((w, h)) = arg("--size").and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))) {
+        vp = vp.with_inner_size([w, h]);
+    }
     if shot.is_some() {
         // Never steal focus during automated checks; draw behind other windows.
         vp = vp.with_active(false);

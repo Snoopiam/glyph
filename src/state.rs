@@ -96,14 +96,7 @@ pub struct Live {
 
 impl Default for Live {
     fn default() -> Self {
-        Live {
-            enabled: false,
-            watch: true,
-            design: Design::default(),
-            places: dirs::desktop_dir().map(|d| d.to_string_lossy().to_string()).into_iter().collect(),
-            skip: vec![],
-            painted: BTreeMap::new(),
-        }
+        Live { enabled: false, watch: true, design: Design::default(), places: dirs::desktop_dir().map(|d| d.to_string_lossy().to_string()).into_iter().collect(), skip: vec![], painted: BTreeMap::new() }
     }
 }
 
@@ -138,6 +131,11 @@ pub struct Store {
 
 pub fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("Glyph")
+}
+
+/// Pictures made for a change that may still wait in the pending queue (swept once applied or discarded).
+pub fn staged_dir() -> PathBuf {
+    data_dir().join("staged")
 }
 
 /// First run after the rename: copy %APPDATA%\Iconsmith to %APPDATA%\Glyph. Copy, not move:
@@ -180,10 +178,7 @@ pub fn ago(t: u64) -> String {
 impl Store {
     pub fn load() -> Store {
         migrate_old_data();
-        let mut s: Store = std::fs::read_to_string(data_dir().join("state.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut s: Store = std::fs::read_to_string(data_dir().join("state.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         // old defaults from before the rebrand become the new ones
         if s.personal.name == "Iconsmith" {
             s.personal.name = "Glyph".into();
