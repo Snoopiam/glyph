@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
-pub const MAX_BOARDS: usize = 12;
+/// Artboards open at once: each keeps its source, styled result, 8 variations and undo steps, so
+/// past this the oldest closes; a soft warning comes first at `WARN_BOARDS`.
+pub const MAX_BOARDS: usize = 24;
+const WARN_BOARDS: usize = 20;
 const BOARD: f32 = 256.0;
 const GAP: f32 = 76.0;
 /// Artboards per row in the tidy grid, and the row pitch (name label above, 64/16 previews below).
@@ -183,6 +186,11 @@ pub struct Studio {
     edit_armed: bool,
     /// The canvas on screen last frame (for drops that land on an artboard).
     canvas: Rect,
+    /// Clear all was pressed with several artboards open: asking first.
+    confirm_clear: bool,
+    /// Entrance animation: the frame the editor was last drawn, and when it was (re)entered.
+    seen_pass: u64,
+    entered_at: f64,
     next_id: u64,
     assets: Option<Vec<PathBuf>>,
     asset_tex: HashMap<PathBuf, Option<TextureHandle>>,
@@ -219,6 +227,9 @@ impl Default for Studio {
             moving: false,
             edit_armed: false,
             canvas: Rect::NOTHING,
+            confirm_clear: false,
+            seen_pass: 0,
+            entered_at: f64::NEG_INFINITY,
             next_id: 1,
             assets: None,
             asset_tex: HashMap::new(),
@@ -257,7 +268,11 @@ impl Studio {
             return;
         }
         if self.boards.len() >= MAX_BOARDS {
-            self.boards.remove(0);
+            let old = self.boards.remove(0);
+            self.focus = self.focus.saturating_sub(1);
+            self.errors.push(format!("{MAX_BOARDS} artboards is the limit: closed the oldest ({}) to keep memory in check", old.name));
+        } else if self.boards.len() + 1 == WARN_BOARDS {
+            self.errors.push(format!("{WARN_BOARDS} artboards open (about {} MB). Clear all closes them in one click.", self.memory_mb()));
         }
         self.apply_sel = target.clone();
         // the first grid slot no artboard (moved or not) covers
@@ -285,6 +300,30 @@ impl Studio {
             return None;
         }
         (0..self.boards.len()).rev().find(|&i| Rect::from_min_size(self.canvas.min + self.pan + self.boards[i].pos * self.zoom, vec2(BOARD, BOARD) * self.zoom).contains(pt))
+    }
+
+    /// Close every artboard (Clear all).
+    pub fn clear(&mut self) {
+        self.boards.clear();
+        self.focus = 0;
+        self.fitted = false;
+        self.confirm_clear = false;
+    }
+
+    /// Rough memory held by the open artboards' pictures, in MB (shared undo / history pictures counted once).
+    pub fn memory_mb(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let mut bytes = 0usize;
+        for b in &self.boards {
+            let shared = std::iter::once(&b.src).chain(b.after.iter()).chain(b.history.iter().map(|h| &h.0)).chain(b.undo.iter().chain(&b.redo).flat_map(|u| std::iter::once(&u.src).chain(u.styled.iter())));
+            for im in shared {
+                if seen.insert(Arc::as_ptr(im)) {
+                    bytes += im.as_raw().len();
+                }
+            }
+            bytes += b.before.iter().chain(b.out.iter()).map(|i| i.as_raw().len()).sum::<usize>();
+        }
+        bytes / (1024 * 1024)
     }
 
     /// Re-pack every artboard into the tidy grid, in order.
@@ -609,6 +648,25 @@ fn gradient(painter: &egui::Painter, r: Rect, c: [Color32; 4]) {
     painter.add(m);
 }
 
+/// Entrance progress 0..1 for `t` seconds after arriving in the editor (0.3s, cubic ease-out).
+fn entrance(t: f64) -> f32 {
+    let x = (t / 0.3).clamp(0.0, 1.0) as f32;
+    1.0 - (1.0 - x).powi(3)
+}
+
+/// Screen spacing of the canvas dot grid: 24 world units times the zoom, halved or doubled
+/// until it lands in 12..=48px.
+fn grid_step(zoom: f32) -> f32 {
+    let mut step = 24.0 * zoom;
+    while step > 48.0 {
+        step /= 2.0;
+    }
+    while step < 12.0 {
+        step *= 2.0;
+    }
+    step
+}
+
 fn backdrop(painter: &egui::Painter, r: Rect, kind: usize, cell: f32) {
     match kind {
         0 => {
@@ -799,11 +857,32 @@ impl App {
         let left = Rect::from_min_size(full.min, vec2(lw, full.height()));
         let right = Rect::from_min_max(pos2(full.max.x - rw, full.min.y), full.max);
         let center = Rect::from_min_max(pos2(left.max.x + if tree { gap } else { 0.0 }, full.min.y), pos2(right.min.x - gap, full.max.y));
-        if tree {
-            ui.scope_builder(UiBuilder::new().max_rect(left), |ui| self.studio_tree(ui));
+        // entrance: on arriving here the rails slide in from their sides and the canvas rises in,
+        // all fading up over ~0.3s (ease-out), like stepping into a design workspace
+        let (pass, now) = (ctx.cumulative_pass_nr(), ctx.input(|i| i.time));
+        if self.studio.seen_pass + 1 < pass {
+            self.studio.entered_at = now;
         }
-        self.studio_canvas(ui, center);
-        ui.scope_builder(UiBuilder::new().max_rect(right), |ui| self.studio_inspector(ui));
+        self.studio.seen_pass = pass;
+        let e = entrance(now - self.studio.entered_at);
+        if e < 1.0 {
+            ctx.request_repaint();
+        }
+        let slide = |r: Rect, dx: f32, dy: f32| r.translate(vec2(dx, dy) * (1.0 - e));
+        if tree {
+            ui.scope_builder(UiBuilder::new().max_rect(slide(left, -32.0, 0.0)), |ui| {
+                ui.set_opacity(e);
+                self.studio_tree(ui)
+            });
+        }
+        ui.scope_builder(UiBuilder::new().max_rect(center), |ui| {
+            ui.set_opacity(e);
+            self.studio_canvas(ui, slide(center, 0.0, 18.0))
+        });
+        ui.scope_builder(UiBuilder::new().max_rect(slide(right, 32.0, 0.0)), |ui| {
+            ui.set_opacity(e);
+            self.studio_inspector(ui)
+        });
     }
 
     // ---------------------------------------------------------------- assets tree
@@ -912,9 +991,10 @@ impl App {
             st.fitted = true;
             st.fit(rect.size());
         }
-        // dot grid that moves with the canvas
-        let step = 24.0 * st.zoom;
-        if step >= 9.0 {
+        // dot grid that moves with the canvas: dots stay 1.2px on screen at any zoom, and the spacing
+        // steps by 2x (still on the 24-unit world grid) so it stays between 12 and 48px apart
+        let step = grid_step(st.zoom);
+        {
             let dot = if p.dark { Color32::from_white_alpha(26) } else { Color32::from_black_alpha(34) };
             let x0 = rect.left() + st.pan.x.rem_euclid(step);
             let y0 = rect.top() + st.pan.y.rem_euclid(step);
@@ -922,7 +1002,7 @@ impl App {
             while y < rect.bottom() {
                 let mut x = x0;
                 while x < rect.right() {
-                    painter.circle_filled(pos2(x, y), 1.1, dot);
+                    painter.circle_filled(pos2(x, y), 1.2, dot);
                     x += step;
                 }
                 y += step;
@@ -1081,7 +1161,8 @@ impl App {
             let b = &st.boards[i];
             let focused = i == st.focus && b.sel;
             painter.text(r.left_top() - vec2(0.0, 8.0), Align2::LEFT_BOTTOM, elide(&b.name, ((r.width() - 24.0) / 7.0).max(6.0) as usize), theme::bf(12.5), if b.sel { p.accent } else { p.sub });
-            backdrop(&painter.with_clip_rect(r.intersect(rect)), r, st.backdrop, 16.0 * st.zoom);
+            // fixed 8px tiles on screen: scaling them with zoom turned the checker into big squares
+            backdrop(&painter.with_clip_rect(r.intersect(rect)), r, st.backdrop, 8.0);
             let t = if st.show_before { b.tex.first() } else { b.tex.get(1) };
             if let Some(t) = t {
                 painter.image(t.id(), r, UV, Color32::WHITE);
@@ -1205,7 +1286,7 @@ impl App {
         // status pill (bottom): zoom, counts, before/after, backdrop
         // a narrow canvas (small window) gets a compact bar: icon-only Fit / Tidy, counts in a tooltip
         let compact = rect.width() < 580.0;
-        let bar = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 30.0), vec2(if compact { 300.0 } else { 540.0 }, 36.0));
+        let bar = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 30.0), vec2(if compact { 332.0 } else { 572.0 }, 36.0));
         painter.rect(bar, CornerRadius::same(18), p.card, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
         let mut x = bar.left() + 10.0;
         let mut btn = |painter: &egui::Painter, w: f32, text: String, on: bool, id: &str, hint: &str| -> bool {
@@ -1241,7 +1322,16 @@ impl App {
             st.fit(rect.size());
         }
         if !compact {
-            btn(&painter, 170.0, counts, false, "count", "Ctrl+A selects all, Delete closes the selected");
+            btn(&painter, 170.0, counts, false, "count", &format!("Ctrl+A selects all, Delete closes the selected
+~{} MB of pictures in memory", st.memory_mb()));
+        }
+        let clear_hint = format!("Clear all: close every artboard ({n} open)");
+        if btn(&painter, 30.0, ph::TRASH.into(), st.confirm_clear, "clear", &clear_hint) && n > 0 {
+            if n == 1 {
+                st.clear();
+            } else {
+                st.confirm_clear = !st.confirm_clear;
+            }
         }
         let before = st.show_before;
         if btn(&painter, if compact { 62.0 } else { 82.0 }, if before { "Before".into() } else { "After".into() }, before, "ba", "Show the original (before) or the styled result (after)") {
@@ -1250,6 +1340,27 @@ impl App {
         let bd = [ph::CHECKERBOARD, ph::MOON, ph::SUN][st.backdrop.min(2)];
         if btn(&painter, 30.0, bd.into(), false, "bd", "Backdrop: checker, dark, light") {
             st.backdrop = (st.backdrop + 1) % 3;
+        }
+
+        // Clear all with several artboards: a small confirm just above the bar
+        if st.confirm_clear {
+            let (mut yes, mut no) = (false, ui.input(|i| i.key_pressed(Key::Escape)));
+            egui::Area::new(Id::new("ie_clear_confirm")).order(egui::Order::Foreground).pivot(Align2::CENTER_BOTTOM).fixed_pos(bar.center_top() - vec2(0.0, 8.0)).show(ui.ctx(), |ui| {
+                egui::Frame::new().fill(p.card_hi).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.line)).inner_margin(Margin::same(12)).show(ui, |ui| {
+                    ui.label(btxt(format!("Close all {} artboards?", st.boards.len()), 13.5, p.text));
+                    ui.label(txt("Their styles and undo history go too.", 12.0, p.sub));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        yes = theme::button(ui, Kind::Danger, ph::TRASH, "Close all").clicked();
+                        no |= theme::button(ui, Kind::Secondary, "", "Cancel").clicked();
+                    });
+                });
+            });
+            if yes {
+                st.clear();
+            } else if no || st.boards.len() < 2 {
+                st.confirm_clear = false;
+            }
         }
 
         for a in acts {
@@ -1688,11 +1799,13 @@ mod tests {
         s.set_source(img(3), "a again".into(), Some("ft:.a".into()));
         assert_eq!((s.boards.len(), s.focus), (2, 0), "re-opening a target focuses its artboard");
         assert!(s.boards[0].sel && !s.boards[1].sel);
-        for k in 0..20 {
+        for k in 0..30 {
             s.set_source(img(k), format!("x{k}"), None);
         }
         assert_eq!(s.boards.len(), MAX_BOARDS);
-        assert_eq!(s.cur().unwrap().name, "x19");
+        assert!(s.errors.iter().any(|e| e.contains("limit")), "closing the oldest is announced");
+        assert!(s.errors.iter().any(|e| e.contains("MB")), "a soft warning came first, with the memory estimate");
+        assert_eq!(s.cur().unwrap().name, "x29");
         s.remove(s.focus);
         assert!(s.focus < s.boards.len());
     }
@@ -1929,6 +2042,37 @@ mod tests {
         let c = s.canvas.min + s.pan + (s.boards[1].pos + vec2(128.0, 128.0)) * s.zoom;
         assert_eq!(s.board_at(c), Some(1));
         assert_eq!(s.board_at(pos2(5.0, 5.0)), None);
+    }
+
+    #[test]
+    fn dot_grid_spacing_stays_between_12_and_48px() {
+        for z in [0.25, 0.4, 0.5, 1.0, 1.7, 2.0, 2.5, 3.0] {
+            let s = grid_step(z);
+            assert!((12.0..=48.0).contains(&s), "zoom {z}: step {s}");
+            // still a power-of-two fraction or multiple of the 24-unit world grid
+            let k = s / (24.0 * z);
+            assert!((k.log2() - k.log2().round()).abs() < 1e-4, "zoom {z}: factor {k}");
+        }
+    }
+
+    #[test]
+    fn entrance_eases_out_and_settles() {
+        assert_eq!(entrance(-1.0), 0.0);
+        assert!(entrance(0.1) > 0.5, "fast start (ease-out)");
+        assert!(entrance(0.2) < 1.0 && entrance(0.2) > entrance(0.1));
+        assert_eq!((entrance(0.3), entrance(5.0), entrance(f64::INFINITY)), (1.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn clear_all_closes_every_artboard() {
+        let mut s = Studio::default();
+        for k in 0..5 {
+            s.set_source(img(k), format!("b{k}"), None);
+        }
+        assert!(s.memory_mb() < 100);
+        s.confirm_clear = true;
+        s.clear();
+        assert_eq!((s.boards.len(), s.focus, s.confirm_clear, s.memory_mb()), (0, 0, false, 0));
     }
 
     #[test]

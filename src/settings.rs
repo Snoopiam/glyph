@@ -15,17 +15,11 @@ impl App {
         theme::page_title(ui, ph::GEAR_SIX, "Settings", &format!("Make {} work your way.", self.store.personal.name));
         ui.add_space(18.0);
         let labels: Vec<(String, Option<String>)> = SET_TABS.iter().map(|t| (t.to_string(), None)).collect();
-        let codes: Vec<String> = ["preferences", "personalize", "guard", "live", "troubleshoot", "backup", "ai", "about"].iter().map(|t| format!("nav.settings tab={t}")).collect();
-        // eight tabs need ~640pt: on a small window the strip scrolls sideways instead of clipping "About"
+        let codes: Vec<String> = ["preferences", "personalize", "guard", "troubleshoot", "backup", "ai", "about"].iter().map(|t| format!("nav.settings tab={t}")).collect();
+        // seven tabs need ~580pt: on a small window the strip scrolls sideways instead of clipping "About"
         egui::ScrollArea::horizontal().id_salt("set_tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
             theme::tabs(ui, &mut self.set_tab, &labels, &codes);
         });
-        if self.set_tab == 3 {
-            // Live Folders is its own page now (Targets › Live Folders)
-            self.page = crate::app::Page::LiveFolders;
-            self.set_tab = 0;
-            return;
-        }
         ui.add_space(4.0);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.set_max_width((ui.available_width() - 330.0).max(640.0));
@@ -33,10 +27,9 @@ impl App {
                 0 => self.tab_prefs(ui),
                 1 => self.tab_personalize(ui),
                 2 => self.tab_guard(ui),
-                3 => self.tab_live(ui),
-                4 => self.tab_troubleshoot(ui),
-                5 => self.tab_backup(ui),
-                6 => self.tab_ai(ui),
+                3 => self.tab_troubleshoot(ui),
+                4 => self.tab_backup(ui),
+                5 => self.tab_ai(ui),
                 _ => self.tab_about(ui),
             }
             ui.add_space(30.0);

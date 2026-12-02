@@ -26,9 +26,10 @@ pub enum Page {
     Settings,
 }
 
-pub const SET_TABS: [&str; 8] = ["Preferences", "Personalize", "Icon Guard", "Live folders", "Troubleshoot", "Backup", "AI Engines", "About"];
+// Live Folders is a Targets page in the sidebar, not a Settings tab
+pub const SET_TABS: [&str; 7] = ["Preferences", "Personalize", "Icon Guard", "Troubleshoot", "Backup", "AI Engines", "About"];
 /// Settings tab index of AI Engines (the editor's missing-key prompt jumps here).
-pub const TAB_AI: usize = 6;
+pub const TAB_AI: usize = 5;
 
 pub struct Icons {
     tx: Sender<(String, Src)>,
@@ -721,7 +722,7 @@ impl App {
                             ui.label(txt(ph::QUESTION, 19.0, p.sub));
                             if ui.add(egui::Label::new(txt("Help", 15.0, p.text)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 self.page = Page::Settings;
-                                self.set_tab = 7;
+                                self.set_tab = SET_TABS.len() - 1; // About
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
