@@ -55,12 +55,14 @@ fn main() -> eframe::Result<()> {
     // glyph:// links and Explorer's "Edit with Glyph": hand to the running app, or start it
     // with the command queued
     let link = arg("--uri").map(|u| actions::Cmd::parse(&u)).or_else(|| arg("--edit").map(|p| Ok(actions::Cmd::new("editor.load").with("path", p))));
+    // a link that doesn't parse still opens Glyph, which says what was wrong (not silently dropped)
     let startup = match link {
         Some(Ok(cmd)) => match bridge::call(&cmd) {
             Ok(_) => std::process::exit(0),
-            Err(_) => Some(cmd),
+            Err(_) => Some(Ok(cmd)),
         },
-        _ => None,
+        Some(Err(e)) => Some(Err(e)),
+        None => None,
     };
 
     let icon = brand::app_icon(64);

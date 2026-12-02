@@ -36,21 +36,34 @@ pub struct Icons {
     rx: Receiver<(String, Option<Rgba>)>,
     tex: HashMap<String, TextureHandle>,
     asked: HashSet<String>,
+    /// Keys Windows had no icon for: answered, so they no longer count as pending (otherwise the
+    /// 30ms repaint below runs forever and burns CPU while idle).
+    failed: HashSet<String>,
 }
 
 impl Icons {
     fn new() -> Icons {
+        Self::with_loader(|s| {
+            winsys::com_init();
+            winsys::load_icon(s)
+        })
+    }
+    /// The loader runs on a worker thread (tests pass a fake one).
+    fn with_loader(load: impl Fn(&Src) -> Option<Rgba> + Send + 'static) -> Icons {
         let (tx, wrx) = channel::<(String, Src)>();
         let (wtx, rx) = channel();
         std::thread::spawn(move || {
-            winsys::com_init();
             while let Ok((k, s)) = wrx.recv() {
-                if wtx.send((k, winsys::load_icon(&s))).is_err() {
+                if wtx.send((k, load(&s))).is_err() {
                     break;
                 }
             }
         });
-        Icons { tx, rx, tex: HashMap::new(), asked: HashSet::new() }
+        Icons { tx, rx, tex: HashMap::new(), asked: HashSet::new(), failed: HashSet::new() }
+    }
+    /// Asked but not answered yet (loaded or failed).
+    fn pending(&self) -> bool {
+        self.asked.len() > self.tex.len() + self.failed.len()
     }
     pub fn get(&mut self, key: &str, src: &Src) -> Option<&TextureHandle> {
         if !self.asked.contains(key) {
@@ -63,18 +76,30 @@ impl Icons {
         let mut any = false;
         while let Ok((k, img)) = self.rx.try_recv() {
             any = true;
-            if let Some(i) = img {
-                let ci = egui::ColorImage::from_rgba_unmultiplied([i.w, i.h], &i.px);
-                self.tex.insert(k.clone(), ctx.load_texture(k, ci, egui::TextureOptions::LINEAR));
+            match img {
+                Some(i) => {
+                    let ci = egui::ColorImage::from_rgba_unmultiplied([i.w, i.h], &i.px);
+                    self.tex.insert(k.clone(), ctx.load_texture(k, ci, egui::TextureOptions::LINEAR));
+                }
+                None => {
+                    self.failed.insert(k);
+                }
             }
         }
-        if any || self.asked.len() > self.tex.len() {
+        if any || self.pending() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
     }
     pub fn clear(&mut self) {
         self.tex.clear();
         self.asked.clear();
+        self.failed.clear();
+    }
+    /// Drop one icon so the next `get` loads it again.
+    pub fn forget(&mut self, key: &str) {
+        self.tex.remove(key);
+        self.asked.remove(key);
+        self.failed.remove(key);
     }
 }
 
@@ -155,7 +180,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, shot: Option<PathBuf>, startup: Option<crate::actions::Cmd>) -> App {
+    pub fn new(cc: &eframe::CreationContext, shot: Option<PathBuf>, startup: Option<Result<crate::actions::Cmd, String>>) -> App {
         if shot.is_some() {
             // check pictures start clean: no scroll offsets or open panels restored from a real session
             cc.egui_ctx.memory_mut(|m| *m = egui::Memory::default());
@@ -181,9 +206,12 @@ impl App {
         let apps = catalog::apps();
         let bridge_rx = if shot.is_none() { crate::bridge::serve(cc.egui_ctx.clone()) } else { None };
         let mut ext = std::collections::VecDeque::new();
-        if let Some(cmd) = startup {
+        let mut link_err = None;
+        match startup {
             // a link that started the app: same path as any outside request (no one waits for the reply)
-            ext.push_back(crate::bridge::Request { cmd, reply: std::sync::mpsc::channel().0 });
+            Some(Ok(cmd)) => ext.push_back(crate::bridge::Request { cmd, reply: std::sync::mpsc::channel().0 }),
+            Some(Err(e)) => link_err = Some((format!("Couldn't open that glyph:// link: {e}"), true, 0.0)),
+            None => {}
         }
         App {
             store,
@@ -199,7 +227,7 @@ impl App {
             drop_zones: Vec::new(),
             drop_offer: None,
             confirm: None,
-            toast: None,
+            toast: link_err,
             drops_hooked: false,
             ai_key_input: Default::default(),
             ai_key_saved: None,
@@ -392,8 +420,7 @@ impl App {
         match winsys::restore(&c.target, &c.backup) {
             Ok(()) => {
                 self.store.changes.remove(id);
-                self.icons.tex.remove(&format!("i:{id}"));
-                self.icons.asked.remove(&format!("i:{id}"));
+                self.icons.forget(&format!("i:{id}"));
                 self.store.log(ph::ARROW_COUNTER_CLOCKWISE, format!("Put back the original icon of {}", c.name));
                 self.store.save();
                 true
@@ -1478,7 +1505,7 @@ impl App {
             self.last_watch = t;
             let before = self.store.live.painted.len();
             self.live_paint();
-            let added = self.store.live.painted.len() - before;
+            let added = self.store.live.painted.len().saturating_sub(before); // painting can also drop folders
             if added > 0 {
                 self.store.log(ph::FOLDERS, format!("Live folders painted {added} new folder(s)"));
                 self.store.save();
@@ -1582,5 +1609,36 @@ impl eframe::App for App {
         self.overlays(ctx);
         // last: the UI above has claimed its clicks (window buttons) before an edge press starts a resize
         self.resize_edges(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icons_without_a_windows_icon_stop_the_repaint_loop() {
+        let ctx = egui::Context::default();
+        // one icon Windows can't give (None), one it can
+        let mut icons = Icons::with_loader(|s| match s {
+            Src::Path(p) if p == "missing" => None,
+            _ => Some(Rgba { w: 1, h: 1, px: vec![0, 0, 0, 255] }),
+        });
+        assert!(icons.get("a", &Src::Path("missing".into())).is_none());
+        assert!(icons.get("b", &Src::Path("ok".into())).is_none());
+        assert!(icons.pending());
+        let t0 = std::time::Instant::now();
+        while icons.pending() && t0.elapsed().as_secs() < 5 {
+            icons.pump(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!icons.pending(), "a None answer counts as answered");
+        assert!(icons.failed.contains("a") && icons.tex.contains_key("b"));
+        // asking again doesn't re-queue it; forget() lets it load again
+        icons.get("a", &Src::Path("missing".into()));
+        assert!(!icons.pending());
+        icons.forget("a");
+        icons.get("a", &Src::Path("missing".into()));
+        assert!(icons.pending());
     }
 }

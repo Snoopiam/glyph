@@ -7,26 +7,35 @@ use crate::state;
 use eframe::egui;
 pub use crate::mcp::{call, mcp_config, mcp_main, PORT};
 use serde_json::{json, Value};
-use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// Connections served at once; more get a "busy" error and are closed (a local process flooding
+/// the port can't pile up threads).
+const MAX_CLIENTS: usize = 8;
+/// Largest request line (one JSON-RPC message) accepted.
+const MAX_LINE: u64 = 1024 * 1024;
+/// A client that sends nothing for this long is dropped; a reply that can't be written in this
+/// long ends the connection.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Request {
     pub cmd: Cmd,
     pub reply: Sender<Result<Value, String>>,
 }
 
+/// 32 bytes from the system CSPRNG (BCryptGenRandom), hex: the bridge's shared secret.
 fn new_token() -> String {
-    // RandomState is seeded from the OS RNG per process.
-    let mut s = String::new();
-    for i in 0..2u64 {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u64(i ^ state::now() ^ std::process::id() as u64);
-        s += &format!("{:016x}", h.finish());
-    }
-    s
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut buf = [0u8; 32];
+    let ok = unsafe { BCryptGenRandom(None, &mut buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok();
+    assert!(ok, "the system random number generator failed"); // never ship a guessable token
+    buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Start listening. Returns None when another copy of the app already owns the port.
@@ -41,16 +50,48 @@ pub fn serve(ctx: egui::Context) -> Option<Receiver<Request>> {
 }
 
 fn accept(listener: TcpListener, tx: Sender<Request>, token: String, ctx: egui::Context) {
-    for stream in listener.incoming().flatten() {
-        let (tx, token, ctx) = (tx.clone(), token.clone(), ctx.clone());
-        std::thread::spawn(move || handle(stream, &tx, &token, &ctx));
+    let active = Arc::new(AtomicUsize::new(0));
+    for mut stream in listener.incoming().flatten() {
+        let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            let _ = writeln!(stream, "{}", json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32000, "message": "Glyph is busy (too many connections)"}}));
+            continue; // dropping the stream closes it
+        }
+        let (tx, token, ctx, active) = (tx.clone(), token.clone(), ctx.clone(), active.clone());
+        std::thread::spawn(move || {
+            handle(stream, &tx, &token, &ctx);
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
     }
+}
+
+/// One request line of at most `MAX_LINE` bytes. None at end of stream, on a timeout, or when the
+/// line is too long (the connection is then closed after an error).
+fn read_line(r: &mut impl BufRead) -> Option<Result<String, ()>> {
+    let mut buf = Vec::new();
+    let n = r.by_ref().take(MAX_LINE + 1).read_until(b'\n', &mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    if buf.len() as u64 > MAX_LINE && buf.last() != Some(&b'\n') {
+        return Some(Err(()));
+    }
+    Some(String::from_utf8(buf).map(|s| s.trim_end().to_string()).map_err(|_| ()))
 }
 
 fn handle(stream: TcpStream, tx: &Sender<Request>, token: &str, ctx: &egui::Context) {
     let Ok(mut out) = stream.try_clone() else { return };
-    for line in BufReader::new(stream).lines() {
-        let Ok(line) = line else { return };
+    let mut reader = BufReader::new(stream);
+    while let Some(line) = read_line(&mut reader) {
+        let Ok(line) = line else {
+            let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": format!("Request too large or not UTF-8 (max {MAX_LINE} bytes)")}}));
+            return;
+        };
+        if line.is_empty() {
+            continue;
+        }
         let mut id = Value::Null;
         let reply: Result<Value, (i64, String)> = (|| {
             let v: Value = serde_json::from_str(&line).map_err(|e| (-32700, format!("Parse error: {e}")))?;
@@ -102,5 +143,40 @@ mod tests {
         assert_eq!(good["ok"], "state.summary");
         let alias = call_at(addr, "s3cret", &Cmd::new("icon.reset")).unwrap();
         assert_eq!(alias.unwrap_err(), "nope", "action errors come back as JSON-RPC errors");
+    }
+
+    #[test]
+    fn tokens_are_32_random_bytes_in_hex() {
+        let (a, b) = (new_token(), new_token());
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(a, b, "fresh randomness each time");
+        // not all one byte value (a stuck RNG)
+        assert!(a.as_bytes().windows(2).any(|w| w[0] != w[1]));
+    }
+
+    #[test]
+    fn oversized_requests_and_extra_clients_are_refused() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, _rx) = channel::<Request>();
+        std::thread::spawn(move || accept(listener, tx, "t".into(), egui::Context::default()));
+        // a line past the cap gets an error and the connection closes
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let big = vec![b'x'; MAX_LINE as usize + 10];
+        let _ = s.write_all(&big);
+        let mut reply = String::new();
+        let _ = BufReader::new(&s).read_line(&mut reply);
+        assert!(reply.contains("too large"), "got {reply:?}");
+        // MAX_CLIENTS idle connections held open: the next one is told it's busy
+        let held: Vec<TcpStream> = (0..MAX_CLIENTS).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(200));
+        let extra = TcpStream::connect(addr).unwrap();
+        extra.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut busy = String::new();
+        let _ = BufReader::new(&extra).read_line(&mut busy);
+        assert!(busy.contains("busy"), "got {busy:?}");
+        drop(held);
     }
 }

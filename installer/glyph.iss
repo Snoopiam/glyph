@@ -69,48 +69,97 @@ Name: "{userdesktop}\Glyph"; Filename: "{app}\glyph.exe"; Tasks: desktopicon
 Root: HKCU; Subkey: "Software\Classes\glyph"; ValueType: string; ValueName: ""; ValueData: "URL:Glyph Action"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\glyph"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\glyph\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\glyph.exe"" --uri ""%1"""
-; user PATH
-Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
-
-[Run]
-Filename: "{app}\glyph.exe"; Description: "Launch Glyph"; Flags: nowait postinstall skipifsilent
-
-[Code]
+; user PATH: written by AddToPath in [Code]
 const
   EnvKey = 'Environment';
 
-function NeedsAddPath(Dir: string): Boolean;
+{ How a PATH entry compares: trimmed, no trailing backslash (except a drive root), upper case. }
+function PathKey(S: string): string;
+begin
+  S := Trim(S);
+  while (Length(S) > 3) and (S[Length(S)] = '\') do
+    Delete(S, Length(S), 1);
+  Result := Uppercase(S);
+end;
+
+{ Path rebuilt: entries trimmed, empty ones and duplicates dropped, and Skip (when not '')
+  removed. No leading, trailing or doubled ';'. }
+function CleanPath(Path, Skip: string): string;
+var
+  Entry, Seen: string;
+  P: Integer;
+begin
+  Result := '';
+  Seen := ';';
+  Path := Path + ';';
+  while Length(Path) > 0 do
+  begin
+    P := Pos(';', Path);
+    Entry := Trim(Copy(Path, 1, P - 1));
+    Delete(Path, 1, P);
+    if (Entry <> '') and ((Skip = '') or (PathKey(Entry) <> PathKey(Skip))) and (Pos(';' + PathKey(Entry) + ';', Seen) = 0) then
+    begin
+      Seen := Seen + PathKey(Entry) + ';';
+      if Result <> '' then
+        Result := Result + ';';
+      Result := Result + Entry;
+    end;
+  end;
+end;
+
+procedure AddToPath(Dir: string);
 var
   Path: string;
 begin
   if not RegQueryStringValue(HKCU, EnvKey, 'Path', Path) then
-  begin
-    Result := True;
-    exit;
-  end;
-  Result := Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(Path) + ';') = 0;
+    Path := '';
+  RegWriteExpandStringValue(HKCU, EnvKey, 'Path', CleanPath(Path + ';' + Dir, ''));
 end;
 
 procedure RemoveFromPath(Dir: string);
 var
-  Path, Upper, Needle: string;
-  P: Integer;
+  Path: string;
 begin
   if not RegQueryStringValue(HKCU, EnvKey, 'Path', Path) then
     exit;
-  Path := ';' + Path + ';';
-  Upper := Uppercase(Path);
-  Needle := ';' + Uppercase(Dir) + ';';
-  P := Pos(Needle, Upper);
-  if P = 0 then
-    exit;
-  Delete(Path, P, Length(Needle) - 1);
-  // trim the sentinels added above
-  if (Length(Path) > 0) and (Path[1] = ';') then
-    Delete(Path, 1, 1);
-  if (Length(Path) > 0) and (Path[Length(Path)] = ';') then
-    Delete(Path, Length(Path), 1);
-  RegWriteExpandStringValue(HKCU, EnvKey, 'Path', Path);
+  Path := CleanPath(Path, Dir);
+  if Path = '' then
+    RegDeleteValue(HKCU, EnvKey, 'Path')
+  else
+    RegWriteExpandStringValue(HKCU, EnvKey, 'Path', Path);
+end;
+
+{ glyph-mcp.exe runs headless under Claude Desktop / Cursor (no window, so CloseApplications
+  can't ask it to quit): stop the copies running from this install folder before replacing or
+  removing the files. Other copies (a dev build elsewhere) are left alone. }
+procedure StopMcp();
+var
+  Dir: string;
+  Code: Integer;
+begin
+  Dir := ExpandConstant('{app}');
+  StringChangeEx(Dir, '''', '''''', True);
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command "Get-Process glyph-mcp -ErrorAction SilentlyContinue | Where-Object { $_.Path -like ''' + Dir + '\*'' } | Stop-Process -Force"',
+    '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopMcp();
+  Result := '';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
+    AddToPath(ExpandConstant('{app}'));
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopMcp();
+  Result := True;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

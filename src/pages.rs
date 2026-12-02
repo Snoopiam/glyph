@@ -303,13 +303,7 @@ impl App {
             });
             ui.add_space(4.0);
             if !self.guard_issues.is_empty() && status_row(ui, "Icon Guard", &format!("{} icons were changed back", self.guard_issues.len()), "Fix") {
-                for id in self.guard_issues.clone() {
-                    if let Some(c) = self.store.changes.get(&id).cloned() {
-                        let _ = winsys::apply(&c.target, &c.icon);
-                    }
-                }
-                self.guard_issues.clear();
-                self.toast("Icons fixed", false);
+                self.guard_fix();
             }
             if status_row(ui, "Icon cache", "Refresh it if an icon looks stuck", "Refresh") {
                 winsys::refresh_icon_cache();
@@ -343,6 +337,30 @@ impl App {
                 });
             }
         });
+    }
+
+    /// Icon Guard "Fix": re-apply each changed-back icon. Failures stay listed (and are reported)
+    /// instead of being cleared as if they'd worked.
+    pub fn guard_fix(&mut self) {
+        let issues = std::mem::take(&mut self.guard_issues);
+        let total = issues.len();
+        let mut failed: Vec<String> = vec![];
+        let mut first_err = None;
+        for id in issues {
+            // an icon no longer customised has nothing to restore
+            if let Some(c) = self.store.changes.get(&id).cloned() {
+                if let Err(e) = winsys::apply(&c.target, &c.icon) {
+                    first_err.get_or_insert(e);
+                    failed.push(id);
+                }
+            }
+        }
+        let bad = failed.len();
+        self.guard_issues = failed;
+        match first_err {
+            None => self.toast(format!("Fixed {total} icon{}", if total == 1 { "" } else { "s" }), false),
+            Some(e) => self.toast(format!("Fixed {} of {total}. {bad} couldn't be re-applied: {e}", total - bad), true),
+        }
     }
 
     pub fn repair_shortcuts(&mut self) {

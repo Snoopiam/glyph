@@ -69,17 +69,33 @@ pub fn split_loc(loc: &str) -> (String, i32) {
     (expand(loc), 0)
 }
 
+/// `%SystemRoot%`-style variables expanded the way Windows does (Win32 ExpandEnvironmentStringsW:
+/// unknown names stay as written, later ones still expand).
 pub fn expand(s: &str) -> String {
-    let mut out = s.to_string();
-    while let Some(a) = out.find('%') {
-        let Some(b) = out[a + 1..].find('%') else { break };
-        let name = &out[a + 1..a + 1 + b];
-        match std::env::var(name) {
-            Ok(v) => out.replace_range(a..a + 2 + b, &v),
-            Err(_) => break,
-        }
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    if !s.contains('%') {
+        return s.to_string();
     }
-    out
+    let src = wide(s);
+    let src = PCWSTR(src.as_ptr());
+    // first call reports the size needed (in u16s, with the terminator)
+    let need = unsafe { ExpandEnvironmentStringsW(src, None) } as usize;
+    if need == 0 {
+        return s.to_string();
+    }
+    let mut buf = vec![0u16; need];
+    let got = unsafe { ExpandEnvironmentStringsW(src, Some(&mut buf)) } as usize;
+    if got == 0 || got > buf.len() {
+        return s.to_string();
+    }
+    String::from_utf16_lossy(&buf[..got - 1])
+}
+
+/// A shortcut's icon location whose file is gone (after expanding environment variables, so a
+/// valid `%SystemRoot%\...` icon is never taken for missing). Empty = the target's own icon.
+pub fn icon_file_missing(loc: &str) -> bool {
+    let (file, _) = split_loc(loc);
+    !file.is_empty() && !Path::new(&file).exists()
 }
 
 pub fn load_icon(src: &Src) -> Option<Rgba> {
@@ -261,7 +277,8 @@ pub fn apply(t: &Target, icon: &str) -> Result<Backup, String> {
             let created = r.open_subkey(path).is_err();
             let (k, _) = r.create_subkey(path).map_err(err)?;
             let prev = k.get_raw_value(value).ok().and_then(|v| reg_str(&v));
-            reg_write(&k, value, icon, false).map_err(err)?;
+            // a %SystemRoot%-style path must stay REG_EXPAND_SZ or Windows reads it literally
+            reg_write(&k, value, icon, icon.contains('%')).map_err(err)?;
             Backup { expand: prev.as_ref().is_some_and(|p| p.1), prev: prev.map(|p| p.0), created }
         }
         Target::Lnk(p) => {
@@ -424,8 +441,7 @@ pub fn repair_shortcuts(dirs: &[PathBuf]) -> (usize, usize) {
         for l in find_links(d) {
             let p = l.to_string_lossy().to_string();
             if let Some(loc) = lnk_icon(&p) {
-                let (file, _) = split_loc(&loc);
-                if !file.is_empty() && !Path::new(&file).exists() {
+                if icon_file_missing(&loc) {
                     if lnk_set_icon(&p, "", 0).is_ok() {
                         fixed += 1;
                     } else {
@@ -933,5 +949,23 @@ mod tests {
         cred_clear(&t).unwrap();
         assert_eq!(cred_get(&t), None);
         cred_clear(&t).unwrap(); // clearing twice is fine
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    #[test]
+    fn env_vars_expand_like_windows_and_valid_shortcut_icons_count_as_present() {
+        let root = std::env::var("SystemRoot").unwrap();
+        assert_eq!(expand(r"%SystemRoot%\System32"), format!(r"{root}\System32"));
+        // an unknown name stays as written, and later variables still expand (the old loop stopped)
+        assert_eq!(expand("%GLYPH_NO_SUCH_VAR%;%SystemRoot%"), format!("%GLYPH_NO_SUCH_VAR%;{root}"));
+        assert_eq!(expand("plain"), "plain");
+        // Shortcut repair: an env-var icon that exists is kept; a gone file is flagged
+        assert!(!icon_file_missing(r"%SystemRoot%\System32\shell32.dll,3"));
+        assert!(icon_file_missing(r"C:\glyph-definitely-missing\x.ico,0"));
+        assert!(!icon_file_missing(""), "no icon file = the target's own icon, nothing to repair");
     }
 }
