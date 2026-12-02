@@ -1203,7 +1203,9 @@ impl App {
         }
 
         // status pill (bottom): zoom, counts, before/after, backdrop
-        let bar = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 30.0), vec2(540.0, 36.0));
+        // a narrow canvas (small window) gets a compact bar: icon-only Fit / Tidy, counts in a tooltip
+        let compact = rect.width() < 580.0;
+        let bar = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 30.0), vec2(if compact { 300.0 } else { 540.0 }, 36.0));
         painter.rect(bar, CornerRadius::same(18), p.card, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
         let mut x = bar.left() + 10.0;
         let mut btn = |painter: &egui::Painter, w: f32, text: String, on: bool, id: &str, hint: &str| -> bool {
@@ -1227,18 +1229,22 @@ impl App {
         if btn(&painter, 26.0, ph::PLUS.into(), false, "zi", "Zoom in (Ctrl+= or Ctrl++; Ctrl+wheel zooms at the pointer)") {
             st.zoom_at(rect.min, center, 1.2);
         }
-        if btn(&painter, 46.0, format!("{} Fit", ph::CORNERS_OUT), false, "fit", "Fit all artboards in view (Ctrl+0)") {
+        let n = st.boards.len();
+        let counts = format!("{} {n} artboard{}  ·  {} selected", ph::STACK, if n == 1 { "" } else { "s" }, st.selected());
+        let (fit, tidy) = if compact { (ph::CORNERS_OUT.to_string(), ph::SQUARES_FOUR.to_string()) } else { (format!("{} Fit", ph::CORNERS_OUT), format!("{} Tidy", ph::SQUARES_FOUR)) };
+        if btn(&painter, if compact { 30.0 } else { 46.0 }, fit, false, "fit", "Fit all artboards in view (Ctrl+0)") {
             st.fit(rect.size());
         }
-        if btn(&painter, 66.0, format!("{} Tidy", ph::SQUARES_FOUR), false, "tidy", "Tidy grid: re-pack the artboards into neat rows") {
+        if btn(&painter, if compact { 30.0 } else { 66.0 }, tidy, false, "tidy", &if compact { format!("Tidy grid: re-pack the artboards into neat rows
+{counts}") } else { "Tidy grid: re-pack the artboards into neat rows".into() }) {
             st.tidy();
             st.fit(rect.size());
         }
-        let n = st.boards.len();
-        let counts = format!("{} {n} artboard{}  ·  {} selected", ph::STACK, if n == 1 { "" } else { "s" }, st.selected());
-        btn(&painter, 170.0, counts, false, "count", "Ctrl+A selects all, Delete closes the selected");
+        if !compact {
+            btn(&painter, 170.0, counts, false, "count", "Ctrl+A selects all, Delete closes the selected");
+        }
         let before = st.show_before;
-        if btn(&painter, 82.0, if before { "Before".into() } else { "After".into() }, before, "ba", "Show the original (before) or the styled result (after)") {
+        if btn(&painter, if compact { 62.0 } else { 82.0 }, if before { "Before".into() } else { "After".into() }, before, "ba", "Show the original (before) or the styled result (after)") {
             st.show_before = !before;
         }
         let bd = [ph::CHECKERBOARD, ph::MOON, ph::SUN][st.backdrop.min(2)];

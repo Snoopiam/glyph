@@ -16,7 +16,10 @@ impl App {
         ui.add_space(18.0);
         let labels: Vec<(String, Option<String>)> = SET_TABS.iter().map(|t| (t.to_string(), None)).collect();
         let codes: Vec<String> = ["preferences", "personalize", "guard", "live", "troubleshoot", "backup", "ai", "about"].iter().map(|t| format!("nav.settings tab={t}")).collect();
-        theme::tabs(ui, &mut self.set_tab, &labels, &codes);
+        // eight tabs need ~640pt: on a small window the strip scrolls sideways instead of clipping "About"
+        egui::ScrollArea::horizontal().id_salt("set_tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
+            theme::tabs(ui, &mut self.set_tab, &labels, &codes);
+        });
         if self.set_tab == 3 {
             // Live Folders is its own page now (Targets › Live Folders)
             self.page = crate::app::Page::LiveFolders;
@@ -392,7 +395,8 @@ impl App {
                 ui.painter().image(tex, r, UV, Color32::WHITE);
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
-                    ui.set_max_width(ui.available_width() - 80.0);
+                    // never negative: egui panics on a negative width (a narrow window crashed this page)
+                    ui.set_max_width((ui.available_width() - 80.0).max(120.0));
                     ui.add_space(10.0);
                     ui.label(btxt("Your own folder design, with a live preview", 17.0, p.text));
                     ui.label(txt("Folders in the places below get your design. New folders get it too while Glyph is open.", 14.0, p.sub));

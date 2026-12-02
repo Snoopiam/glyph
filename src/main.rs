@@ -70,6 +70,10 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([980.0, 640.0])
         .with_decorations(false)
         .with_icon(egui::IconData { rgba: icon.into_raw(), width: 64, height: 64 });
+    // layout checks: `--size 1024x700` opens the window at that inner size
+    if let Some((w, h)) = arg("--size").and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))) {
+        vp = vp.with_inner_size([w, h]);
+    }
     if shot.is_some() {
         // Never steal focus during automated checks; draw behind other windows.
         vp = vp.with_active(false);

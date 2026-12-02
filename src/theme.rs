@@ -254,16 +254,36 @@ pub fn section(ui: &mut Ui, icon: &str, title: &str) {
 /// A settings row: title + description on the left, a control on the right.
 pub fn row(ui: &mut Ui, title: &str, desc: &str, right: impl FnOnce(&mut Ui)) {
     let p = p();
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_max_width((ui.available_width() - 260.0).max(240.0));
-            ui.label(btxt(title, 14.5, p.text));
-            if !desc.is_empty() {
-                ui.label(txt(desc, 13.0, p.sub));
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
-    });
+    // the control's width from last frame: when label + control don't fit (a wide swatch row on a
+    // small window), the control goes on its own line under the label instead of drawing over it
+    let id = ui.id().with(("row", title));
+    let ctl_w: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let stacked = ui.available_width() < 240.0 + ctl_w + 24.0;
+    let labels = |ui: &mut Ui| {
+        ui.label(btxt(title, 14.5, p.text));
+        if !desc.is_empty() {
+            ui.add(egui::Label::new(txt(desc, 13.0, p.sub)).wrap());
+        }
+    };
+    let used = if stacked {
+        ui.vertical(labels);
+        ui.add_space(4.0);
+        // wrapping, so a control wider than the card (10 swatches) flows onto a second line instead
+        // of spilling past the card's left edge
+        // (top-aligned in a zero-height child: a centred wrap layout would sit mid-way down the page)
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 0.0), egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true), right).response.rect
+    } else {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_max_width((ui.available_width() - ctl_w.max(260.0) - 16.0).max(240.0));
+                labels(ui);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right).response.rect
+        })
+        .inner
+    };
+    // a right-to-left child's rect covers only what the control drew
+    ui.data_mut(|d| d.insert_temp(id, used.width()));
     ui.add_space(14.0);
 }
 
