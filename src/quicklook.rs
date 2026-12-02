@@ -170,15 +170,11 @@ impl App {
         match self.ql_body(ui, &it.name, &sub, true, btns, &codes) {
             Some(0) => match self.ql.styled().cloned() {
                 Some(img) => {
-                    let path = std::env::temp_dir().join(format!("glyph-ql-{}.ico", crate::state::now()));
+                    // staged, not temp: it may wait in the pending queue; Glyph copies it when applying
+                    // and sweeps it once applied or discarded
+                    let path = crate::state::staged_dir().join(format!("glyph-ql-{}-{}.ico", crate::state::now(), crate::folderart::design_hash(&crate::folderart::Design { emblem: Some(it.id.clone()), ..Default::default() })));
                     match iconedit::export_ico(&img, &path) {
-                        Ok(()) => {
-                            let mut c = crate::actions::Cmd::new("icon.apply");
-                            c.args.insert("id".into(), it.id.clone());
-                            c.args.insert("icon".into(), path.display().to_string());
-                            self.exec_ui(&c.text(), &ui.ctx().clone());
-                            let _ = std::fs::remove_file(&path);
-                        }
+                        Ok(()) => self.set_icon(&it.id, format!("{},0", path.display())),
                         Err(e) => self.toast(format!("Couldn't save the styled icon: {e}"), true),
                     }
                 }

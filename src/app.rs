@@ -77,6 +77,13 @@ impl Icons {
     }
 }
 
+/// A picture dropped on a target card, waiting for "Apply As-Is" or "Style in Studio".
+pub struct DropOffer {
+    pub id: String,
+    pub file: PathBuf,
+    pub at: egui::Pos2,
+}
+
 pub struct Editor {
     pub id: String,
     pub choice: Option<String>,
@@ -105,6 +112,9 @@ pub struct App {
     pub apps: Vec<Item>,
     pub icons: Icons,
     pub editor: Option<Editor>,
+    /// Target cards drawn last frame (screen rect, item id), for files dropped onto one.
+    pub drop_zones: Vec<(Rect, String)>,
+    pub drop_offer: Option<DropOffer>,
     pub confirm: Option<Confirm>,
     pub toast: Option<(String, bool, f64)>,
     pub pending: BTreeMap<String, String>,
@@ -173,6 +183,8 @@ impl App {
             apps,
             icons: Icons::new(),
             editor: None,
+            drop_zones: Vec::new(),
+            drop_offer: None,
             confirm: None,
             toast: None,
             drops_hooked: false,
@@ -295,7 +307,7 @@ impl App {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             std::fs::copy(path, &dst).map_err(|e| e.to_string())?;
             Ok(format!("{},0", dst.display()))
-        } else if [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"].iter().any(|e| lower.ends_with(e)) {
+        } else if [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".svg"].iter().any(|e| lower.ends_with(e)) {
             let dst = dir.join(format!("{stem}-{}.ico", &tag[..6]));
             folderart::image_to_ico(path, &dst)?;
             Ok(format!("{},0", dst.display()))
@@ -307,6 +319,7 @@ impl App {
     pub fn set_icon(&mut self, id: &str, icon: String) {
         if self.store.settings.auto_apply {
             self.apply_now(id, &icon);
+            self.sweep_staged();
         } else {
             self.pending.insert(id.to_string(), icon);
             self.toast("Added to pending changes. Press Apply all when ready.", false);
@@ -315,6 +328,22 @@ impl App {
 
     pub fn apply_now(&mut self, id: &str, icon: &str) -> bool {
         let Some(it) = self.find(id).cloned() else { return false };
+        // a staged picture is temporary: Windows gets a lasting copy in Glyph's icons folder
+        let imported;
+        let icon = if winsys::split_loc(icon).0.to_lowercase().starts_with(&state::staged_dir().to_string_lossy().to_lowercase()) {
+            match self.import_icon(&winsys::split_loc(icon).0) {
+                Ok(loc) => {
+                    imported = loc;
+                    imported.as_str()
+                }
+                Err(e) => {
+                    self.toast(e, true);
+                    return false;
+                }
+            }
+        } else {
+            icon
+        };
         // Keep the very first backup so Reset always returns to the true original.
         let (target, prior) = match self.store.changes.get(id) {
             Some(c) => (c.target.clone(), Some(c.backup.clone())),
@@ -359,7 +388,7 @@ impl App {
         let ids: Vec<String> = self.store.changes.keys().cloned().collect();
         let n = ids.len();
         let failed = ids.iter().filter(|id| !self.reset_item(id)).count();
-        self.pending.clear();
+        self.clear_pending();
         self.live_off();
         self.store.active_profile = None;
         self.store.log(ph::ARROW_COUNTER_CLOCKWISE, format!("Reset {} icons", n - failed));
@@ -373,7 +402,24 @@ impl App {
     pub fn apply_pending(&mut self) {
         let p = std::mem::take(&mut self.pending);
         let n = p.iter().filter(|(id, icon)| self.apply_now(id, icon)).count();
+        self.sweep_staged();
         self.toast(format!("Applied {n} of {} changes", p.len()), n != p.len());
+    }
+
+    /// Drop the queue (Discard / Reset all) and the staged pictures it held.
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.sweep_staged();
+    }
+
+    /// Delete staged pictures nothing pending refers to any more (applied ones were copied).
+    pub fn sweep_staged(&self) {
+        let queued: Vec<String> = self.pending.values().map(|v| winsys::split_loc(v).0.to_lowercase()).collect();
+        for f in std::fs::read_dir(state::staged_dir()).into_iter().flatten().flatten() {
+            if !queued.contains(&f.path().to_string_lossy().to_lowercase()) {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
     }
 
     pub fn apply_profile(&mut self, i: usize) {
@@ -926,6 +972,53 @@ impl App {
         self.sel[which] = Some(id.to_string());
     }
 
+    /// The popover for a picture dropped on a target card: apply it as-is (converted to a
+    /// multi-size .ico) or open it in Studio bound to that target.
+    fn drop_offer_ui(&mut self, ctx: &egui::Context) {
+        let Some(off) = &self.drop_offer else { return };
+        let (id, file, at) = (off.id.clone(), off.file.clone(), off.at);
+        let Some(it) = self.find(&id).cloned() else {
+            self.drop_offer = None;
+            return;
+        };
+        let p = p();
+        let fname = file.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let (mut apply, mut studio, mut cancel) = (false, false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        egui::Area::new(Id::new("drop_offer")).order(egui::Order::Foreground).fixed_pos(at + vec2(8.0, 8.0)).constrain(true).show(ctx, |ui| {
+            egui::Frame::new().fill(p.card_hi).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.accent)).inner_margin(Margin::same(14)).shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(110) }).show(ui, |ui| {
+                ui.set_max_width(320.0);
+                ui.horizontal(|ui| {
+                    ui.label(btxt(format!("{}  New icon for {}", ph::IMAGE, crate::pages::elide(&it.name, 26)), 14.0, p.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| cancel |= theme::button(ui, Kind::Ghost, ph::X, "").on_hover_text("Cancel (Esc)").clicked());
+                });
+                ui.label(txt(crate::pages::elide(&fname, 44), 12.0, p.sub));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    apply = theme::button(ui, Kind::Primary, ph::CHECK, "Apply As-Is").on_hover_text("Convert to a multi-size .ico and apply it (or add it to pending changes)").clicked();
+                    studio = theme::button(ui, Kind::Secondary, ph::MAGIC_WAND, "Style in Studio").on_hover_text("Open it in the Icon Editor, ready to apply to this target").clicked();
+                });
+            });
+        });
+        if apply {
+            match self.import_icon(&file.to_string_lossy()) {
+                Ok(loc) => self.set_icon(&id, loc),
+                Err(e) => self.toast(format!("Couldn't convert {fname}: {e}"), true),
+            }
+        }
+        if studio {
+            match crate::iconedit::load_picture(&file.to_string_lossy()) {
+                Ok(img) => {
+                    self.studio.set_source(img, it.name.clone(), Some(id.clone()));
+                    self.page = Page::IconEditor;
+                }
+                Err(e) => self.toast(format!("Couldn't open {fname}: {e}"), true),
+            }
+        }
+        if apply || studio || cancel {
+            self.drop_offer = None;
+        }
+    }
+
     pub fn open_editor(&mut self, id: &str) {
         self.editor = Some(Editor {
             id: id.to_string(),
@@ -1204,7 +1297,7 @@ impl App {
                         ui.label(btxt(format!("{}  {} changes ready", ph::STACK, self.pending.len()), 14.5, p.text));
                         ui.add_space(16.0);
                         if theme::button(ui, Kind::Secondary, "", "Discard").clicked() {
-                            self.pending.clear();
+                            self.clear_pending();
                         }
                         if theme::button(ui, Kind::Primary, ph::CHECK, "Apply all").clicked() {
                             self.apply_pending();
@@ -1356,6 +1449,7 @@ impl eframe::App for App {
         self.screenshot(ctx);
         self.background_jobs(ctx);
         self.take_drops(ctx);
+        self.drop_zones.clear(); // the page below registers this frame's target cards
         let r = ctx.screen_rect();
         if r.width() < 200.0 || r.height() < 200.0 {
             // minimized: nothing to draw (layout would get negative widths), but keep serving requests
@@ -1378,6 +1472,7 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 32, right: 28, top: 26, bottom: 0 }))
             .show(ctx, |ui| self.page_ui(ui));
         self.editor_ui(ctx);
+        self.drop_offer_ui(ctx);
         self.studio_apply_modal(ctx);
         self.pump_bridge(ctx);
         self.confirm_ui(ctx);

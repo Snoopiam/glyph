@@ -140,6 +140,11 @@ pub fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("Glyph")
 }
 
+/// Pictures made for a change that may still wait in the pending queue (swept once applied or discarded).
+pub fn staged_dir() -> PathBuf {
+    data_dir().join("staged")
+}
+
 /// First run after the rename: copy %APPDATA%\Iconsmith to %APPDATA%\Glyph. Copy, not move:
 /// icons already applied in Windows still point at files in the old folder.
 fn migrate_old_data() {

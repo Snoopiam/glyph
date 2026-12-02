@@ -285,7 +285,12 @@ pub fn remove_background(img: &mut RgbaImage, mode: BgRemoveMode, tol: f32, feat
     let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)];
     let mut fac = vec![1.0f32; (w * h) as usize];
     if mode == BgRemoveMode::GlobalKey {
-        let keys: Vec<[u8; 4]> = corners.iter().map(|&(x, y)| img.get_pixel(x as u32, y as u32).0).filter(|c| c[3] >= 128).collect();
+        let mut keys: Vec<[u8; 4]> = corners.iter().map(|&(x, y)| img.get_pixel(x as u32, y as u32).0).filter(|c| c[3] >= 128).collect();
+        if corners.iter().all(|&(x, y)| img.get_pixel(x as u32, y as u32).0[3] < 16) {
+            // already cut out (a rounded app card): key the dominant colour around the icon's
+            // bounding box instead, which is the card fill
+            keys = perimeter_key(img).into_iter().collect();
+        }
         if keys.is_empty() {
             return;
         }
@@ -323,6 +328,23 @@ pub fn remove_background(img: &mut RgbaImage, mode: BgRemoveMode, tol: f32, feat
     for (p, f) in img.pixels_mut().zip(&fac) {
         p.0[3] = (p.0[3] as f32 * f).round() as u8;
     }
+}
+
+/// The most common opaque colour on the rim of the visible pixels' bounding box (L1 within 30
+/// counts as the same colour), or None when nothing on that rim is opaque.
+fn perimeter_key(img: &RgbaImage) -> Option<[u8; 4]> {
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, p) in img.enumerate_pixels() {
+        if p.0[3] >= 128 {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    if x0 > x1 {
+        return None;
+    }
+    let ring: Vec<[u8; 4]> = (x0..=x1).flat_map(|x| [(x, y0), (x, y1)]).chain((y0..=y1).flat_map(|y| [(x0, y), (x1, y)])).map(|(x, y)| img.get_pixel(x, y).0).filter(|c| c[3] >= 128).collect();
+    let close = |a: [u8; 4], b: [u8; 4]| (0..3).map(|i| (a[i] as i32 - b[i] as i32).abs()).sum::<i32>() <= 30;
+    ring.iter().copied().max_by_key(|&c| ring.iter().filter(|&&o| close(o, c)).count())
 }
 
 /// If the icon is already cut out (transparent corners) but sits on a solid card (rounded tile,
@@ -1394,6 +1416,46 @@ mod tests {
         remove_background(&mut im, BgRemoveMode::GlobalKey, 0.4, 0.0);
         assert_eq!(im.get_pixel(7, 16).0[3], 0);
         assert_eq!(im.get_pixel(10, 10).0[3], 255);
+    }
+
+    #[test]
+    fn global_key_on_a_cut_out_card_keys_the_card_colour() {
+        // transparent corners, rounded orange card, white glyph: corners give nothing to key
+        let mut im = card_icon([250, 120, 30], None, [255, 255, 255]);
+        remove_background(&mut im, BgRemoveMode::GlobalKey, 0.1, 0.1);
+        assert_eq!(im.get_pixel(64, 20).0[3], 0, "card fill keyed out");
+        assert_eq!(im.get_pixel(46, 64).0[3], 255, "white glyph kept");
+        assert_eq!(perimeter_key(&RgbaImage::new(8, 8)), None, "nothing visible: nothing to key");
+    }
+
+    #[test]
+    fn jpeg_exif_orientation_6_is_turned_upright() {
+        // 8x4 picture, left half red / right half blue, stored with EXIF Orientation=6 (rotate 90° CW)
+        let im = image::RgbImage::from_fn(8, 4, |x, _| if x < 4 { image::Rgb([230, 20, 20]) } else { image::Rgb([20, 20, 230]) });
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 95).encode_image(&im).unwrap();
+        // APP1 Exif segment: little-endian TIFF, one IFD entry 0x0112 (Orientation) SHORT = 6
+        let mut tiff = b"II*\0".to_vec();
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend_from_slice(&tiff);
+        let mut file = jpg[..2].to_vec(); // SOI
+        file.extend_from_slice(&[0xFF, 0xE1]);
+        file.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        file.extend_from_slice(&app1);
+        file.extend_from_slice(&jpg[2..]);
+        let path = std::env::temp_dir().join(format!("glyph-exif6-{}.jpg", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        let got = load_picture(&path.to_string_lossy());
+        std::fs::remove_file(&path).ok();
+        let got = got.unwrap();
+        assert_eq!(got.dimensions(), (4, 8), "portrait after rotating");
+        let (top, bottom) = (got.get_pixel(2, 1).0, got.get_pixel(2, 6).0);
+        assert!(top[0] > top[2] + 100, "the red (left) half is on top: {top:?}");
+        assert!(bottom[2] > bottom[0] + 100, "the blue half is at the bottom: {bottom:?}");
     }
 
     #[test]

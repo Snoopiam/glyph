@@ -250,6 +250,7 @@ impl App {
                     let Some(it) = self.find(&id).cloned() else { continue };
                     let tex = self.item_tex(&it);
                     let (r, resp) = ui.allocate_exact_size(vec2(78.0, 78.0), Sense::click());
+                    self.drop_zones.push((r, id.clone()));
                     ui.painter().rect(r, p.rs(), if resp.hovered() { p.card_hi } else { p.side }, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
                     if let Some(t) = tex {
                         ui.painter().image(t, Rect::from_center_size(r.center() - vec2(0.0, 9.0), vec2(36.0, 36.0)), UV, Color32::WHITE);
@@ -541,6 +542,7 @@ impl App {
             for i in range {
                 let it = self.list(which)[idx[i]].clone();
                 let (r, resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
+                self.drop_zones.push((r.intersect(ui.clip_rect()), it.id.clone()));
                 let on = sel.as_deref() == Some(it.id.as_str());
                 let inner = r.shrink2(vec2(0.0, 1.5));
                 if on {
@@ -593,6 +595,7 @@ impl App {
                     let it = self.list(which)[ix].clone();
                     let cr = Rect::from_min_size(pos2(rr.left() + c as f32 * cw, rr.top()), vec2(cw, row_h));
                     let resp = ui.interact(cr.shrink(3.0), Id::new(("cell", &it.id)), Sense::click());
+                    self.drop_zones.push((cr.shrink(3.0).intersect(ui.clip_rect()), it.id.clone()));
                     let on = sel.as_deref() == Some(it.id.as_str());
                     let hov = resp.hovered();
                     let bs = isz + 26.0;

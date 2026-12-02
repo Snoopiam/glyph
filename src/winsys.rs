@@ -333,9 +333,13 @@ fn notify(t: &Target) {
         match t {
             Target::Reg { .. } => SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None),
             Target::Lnk(p) | Target::Folder(p) => {
+                // the item itself, then the folder showing it: Explorer redraws a replaced shortcut
+                // (or folder) icon in its parent window only when told the parent changed
                 let w = wide(p);
                 SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, Some(w.as_ptr() as *const _), None);
-                SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, Some(w.as_ptr() as *const _), None);
+                let parent = Path::new(p).parent().map(|d| d.to_string_lossy().to_string()).filter(|d| !d.is_empty()).unwrap_or_else(|| p.clone());
+                let wp = wide(&parent);
+                SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, Some(wp.as_ptr() as *const _), None);
             }
         }
     }
@@ -713,11 +717,33 @@ pub fn needs_admin(msg: &str) -> bool {
     msg.contains("administrator rights")
 }
 
-static DROPS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+/// Files dropped from Explorer, and where (client pixels) the last drop landed.
+type Drops = (Vec<PathBuf>, Option<(i32, i32)>);
+static DROPS: std::sync::Mutex<Drops> = std::sync::Mutex::new((Vec::new(), None));
 static WAKE: std::sync::OnceLock<eframe::egui::Context> = std::sync::OnceLock::new();
+/// Glyph's main window, once the drop hook found it.
+static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-/// Files dropped from Explorer since the last call.
-pub fn take_drops() -> Vec<PathBuf> {
+/// The mouse cursor in Glyph's window client pixels. OLE drops (the path winit uses) carry no
+/// position and egui stops tracking the pointer during an OS drag, so a drop is placed by asking
+/// Windows where the cursor is when the drop is handled.
+pub fn cursor_in_window() -> Option<(i32, i32)> {
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let h = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if h == 0 {
+        return None;
+    }
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    unsafe {
+        GetCursorPos(&mut pt).ok()?;
+        ScreenToClient(HWND(h as *mut _), &mut pt).as_bool().then_some((pt.x, pt.y))
+    }
+}
+
+/// Files dropped from Explorer since the last call, with the drop point in window client pixels
+/// (egui's own pointer position is stale after an OS drag).
+pub fn take_drops() -> Drops {
     std::mem::take(&mut *DROPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -752,12 +778,13 @@ pub fn hook_drops(ctx: &eframe::egui::Context) -> bool {
             let _ = ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None);
         }
         let _ = WAKE.set(ctx.clone());
+        MAIN_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
         SetWindowSubclass(hwnd, Some(drop_proc), 0x6C79, 0).as_bool()
     }
 }
 
 unsafe extern "system" fn drop_proc(h: HWND, msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM, _: usize, _: usize) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::UI::Shell::{DefSubclassProc, DragFinish, DragQueryFileW, HDROP};
+    use windows::Win32::UI::Shell::{DefSubclassProc, DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES {
         let hd = HDROP(wp.0 as *mut _);
         let n = DragQueryFileW(hd, u32::MAX, None);
@@ -767,8 +794,12 @@ unsafe extern "system" fn drop_proc(h: HWND, msg: u32, wp: windows::Win32::Found
             let len = DragQueryFileW(hd, i, Some(&mut buf)) as usize;
             got.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
         }
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        let at = DragQueryPoint(hd, &mut pt).as_bool().then_some((pt.x, pt.y));
         DragFinish(hd);
-        DROPS.lock().unwrap_or_else(|e| e.into_inner()).extend(got);
+        let mut d = DROPS.lock().unwrap_or_else(|e| e.into_inner());
+        d.0.extend(got);
+        d.1 = at.or(d.1);
         if let Some(c) = WAKE.get() {
             c.request_repaint();
         }

@@ -78,6 +78,15 @@ impl Board {
         Board { id, src: Arc::new(src), name, target, prep: Prep::default(), before: None, after: None, style: None, pos, undo: vec![], redo: vec![], out: None, history: vec![], sel: true, gen_prep: None, busy: None, last_prep: None, stale: true, tex: vec![], hist_tex: vec![], version: 0 }
     }
 
+    /// Swap in a new source picture (one undo step), keeping the artboard's target and adjustments.
+    pub fn replace_src(&mut self, img: RgbaImage) {
+        self.push_undo();
+        self.src = Arc::new(img);
+        self.last_prep = None;
+        self.stale = true;
+        self.refresh();
+    }
+
     fn snap(&self) -> BoardSnap {
         BoardSnap { src: self.src.clone(), styled: self.after.clone(), prep: self.prep.clone(), style: self.style }
     }
@@ -172,6 +181,8 @@ pub struct Studio {
     moving: bool,
     /// A slider / handle edit began: snapshot the selection before its first change.
     edit_armed: bool,
+    /// The canvas on screen last frame (for drops that land on an artboard).
+    canvas: Rect,
     next_id: u64,
     assets: Option<Vec<PathBuf>>,
     asset_tex: HashMap<PathBuf, Option<TextureHandle>>,
@@ -207,6 +218,7 @@ impl Default for Studio {
             fitted: false,
             moving: false,
             edit_armed: false,
+            canvas: Rect::NOTHING,
             next_id: 1,
             assets: None,
             asset_tex: HashMap::new(),
@@ -238,6 +250,10 @@ impl Studio {
         if let Some(i) = target.as_ref().and_then(|t| self.boards.iter().position(|b| b.target.as_ref() == Some(t))) {
             self.focus = i;
             self.boards[i].sel = true;
+            self.apply_sel = target;
+            if *self.boards[i].src != img {
+                self.boards[i].replace_src(img);
+            }
             return;
         }
         if self.boards.len() >= MAX_BOARDS {
@@ -261,6 +277,14 @@ impl Studio {
             }
             self.focus = self.focus.min(self.boards.len().saturating_sub(1));
         }
+    }
+
+    /// The artboard under a screen point on last frame's canvas (topmost first).
+    pub fn board_at(&self, pt: Pos2) -> Option<usize> {
+        if !self.canvas.contains(pt) {
+            return None;
+        }
+        (0..self.boards.len()).rev().find(|&i| Rect::from_min_size(self.canvas.min + self.pan + self.boards[i].pos * self.zoom, vec2(BOARD, BOARD) * self.zoom).contains(pt))
     }
 
     /// Re-pack every artboard into the tidy grid, in order.
@@ -540,6 +564,18 @@ pub fn show_size_labels(zoom: f32) -> bool {
 }
 
 /// Picture files Glyph can open, split from everything else (count of skipped files).
+/// The same file once: the shell's drop list and egui's can both report it (and differ in case
+/// or form), so compare canonical, lower-cased paths.
+pub fn dedup_drops(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    files.into_iter().filter(|f| seen.insert(std::fs::canonicalize(f).unwrap_or_else(|_| f.clone()).to_string_lossy().to_lowercase())).collect()
+}
+
+/// Pictures that can go straight onto a target card (Apply As-Is converts them to .ico).
+pub fn card_droppable(f: &Path) -> bool {
+    f.extension().is_some_and(|e| ["png", "ico", "svg"].contains(&e.to_string_lossy().to_lowercase().as_str()))
+}
+
 pub fn droppable(files: &[PathBuf]) -> (Vec<PathBuf>, usize) {
     const EXTS: [&str; 8] = ["png", "ico", "svg", "jpg", "jpeg", "webp", "bmp", "gif"];
     let (ok, bad): (Vec<PathBuf>, Vec<PathBuf>) = files.iter().cloned().partition(|f| {
@@ -678,19 +714,49 @@ impl App {
         if !self.drops_hooked && self.shot.is_none() {
             self.drops_hooked = crate::winsys::hook_drops(ctx);
         }
-        let mut files = crate::winsys::take_drops();
+        let (mut files, at) = crate::winsys::take_drops();
         files.extend(ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>()));
+        let files = dedup_drops(files);
         if files.is_empty() {
             return;
         }
+        // the drag left keyboard focus in Explorer: take it, so Ctrl+Z / Esc work right after a drop
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        // where it landed: the shell's drop point, else where Windows says the cursor is (OLE drops
+        // carry no position and egui's pointer is stale after an OS drag), in client pixels
+        let at = at.or_else(crate::winsys::cursor_in_window).map(|(x, y)| pos2(x as f32, y as f32) / ctx.pixels_per_point()).or_else(|| ctx.input(|i| i.pointer.latest_pos()));
         let (ok, skipped) = droppable(&files);
-        if !ok.is_empty() {
-            self.page = Page::IconEditor;
-            self.studio_import(&ok);
-        }
         if skipped > 0 {
             self.toast(format!("Skipped {skipped} file(s): drop PNG, ICO, SVG, JPG, WebP, BMP or GIF pictures."), true);
         }
+        if ok.is_empty() {
+            return;
+        }
+        if self.page == Page::IconEditor {
+            // onto an artboard: its source picture is replaced (Ctrl+Z brings the old one back) and it
+            // keeps its target; extra files, or a drop on empty canvas, open new artboards
+            if let Some(i) = at.and_then(|p| self.studio.board_at(p)) {
+                match import_asset(&ok[0], &assets_dir()).and_then(|dst| iconedit::load_picture(&dst.to_string_lossy())) {
+                    Ok(img) => {
+                        self.studio.boards[i].replace_src(img);
+                        self.studio.focus = i;
+                        self.toast(format!("Replaced the picture of {} (Ctrl+Z to undo)", self.studio.boards[i].name), false);
+                    }
+                    Err(e) => self.toast(format!("Couldn't open that picture: {e}"), true),
+                }
+                self.studio.assets = None;
+                self.studio_import(&ok[1..]);
+                return;
+            }
+        } else if let Some(id) = at.and_then(|p| self.drop_zones.iter().find(|z| z.0.contains(p)).map(|z| z.1.clone())) {
+            // onto a target card: offer Apply As-Is / Style in Studio for that target
+            if let Some(f) = ok.iter().find(|f| card_droppable(f)) {
+                self.drop_offer = Some(crate::app::DropOffer { id, file: f.clone(), at: at.unwrap_or_default() });
+                return;
+            }
+        }
+        self.page = Page::IconEditor;
+        self.studio_import(&ok);
     }
 
     /// Copy pictures into Glyph's assets and open each as an artboard.
@@ -834,6 +900,7 @@ impl App {
         let mut acts: Vec<CanvasAct> = vec![];
         let resp = ui.interact(rect, Id::new("ie_canvas"), Sense::click_and_drag());
         let st = &mut self.studio;
+        st.canvas = rect;
         let painter = ui.painter().with_clip_rect(rect);
         let bg = if p.dark { Color32::from_rgb(0x0C, 0x0C, 0x0E) } else { Color32::from_rgb(0xE9, 0xE9, 0xEE) };
         painter.rect(rect, p.r(), bg, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
@@ -1815,6 +1882,47 @@ mod tests {
             assert!((back - at).length() < 1e-3, "pointer drifted to {back:?} at zoom {}", s.zoom);
         }
         assert!(s.zoom <= 3.0, "clamped");
+    }
+
+    #[test]
+    fn drops_are_imported_once_even_when_both_sources_report_them() {
+        let dir = std::env::temp_dir().join(format!("glyph-dedup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("A.png");
+        img(1).save(&a).unwrap();
+        let upper = PathBuf::from(a.to_string_lossy().to_uppercase());
+        let got = dedup_drops(vec![a.clone(), upper, a.clone(), dir.join("b.svg")]);
+        assert_eq!(got, vec![a, dir.join("b.svg")]);
+        assert!(card_droppable(Path::new("x.SVG")) && card_droppable(Path::new("y.ico")) && !card_droppable(Path::new("z.jpg")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_an_artboards_source_keeps_its_target_and_undoes() {
+        let mut s = Studio::default();
+        s.set_source(img(1), "Chrome".into(), Some("app:chrome".into()));
+        s.set_source(img(2), "other".into(), None);
+        s.ensure_before();
+        s.boards[0].prep.shadow = 0.4;
+        s.boards[0].replace_src(img(200));
+        assert_eq!(*s.boards[0].src, img(200));
+        assert_eq!((s.boards[0].target.as_deref(), s.boards[0].prep.shadow), (Some("app:chrome"), 0.4), "target and adjustments kept");
+        let expect = iconedit::finish(&iconedit::preprocess(&img(200), &s.boards[0].prep), &s.boards[0].prep);
+        assert_eq!(s.boards[0].out.as_ref(), Some(&expect), "picture rebuilt at once");
+        s.boards[0].undo();
+        assert_eq!(*s.boards[0].src, img(1), "Ctrl+Z restores the old source");
+        // re-opening a bound target with a different picture refreshes it and re-binds Apply
+        s.apply_sel = None;
+        s.set_source(img(77), "Chrome".into(), Some("app:chrome".into()));
+        assert_eq!((s.boards.len(), s.focus, s.apply_sel.as_deref()), (2, 0, Some("app:chrome")));
+        assert_eq!(*s.boards[0].src, img(77));
+        // the drop hit test uses last frame's canvas transform
+        s.canvas = Rect::from_min_size(pos2(100.0, 50.0), vec2(1200.0, 800.0));
+        s.zoom = 0.5;
+        s.pan = vec2(10.0, 20.0);
+        let c = s.canvas.min + s.pan + (s.boards[1].pos + vec2(128.0, 128.0)) * s.zoom;
+        assert_eq!(s.board_at(c), Some(1));
+        assert_eq!(s.board_at(pos2(5.0, 5.0)), None);
     }
 
     #[test]

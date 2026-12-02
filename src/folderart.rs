@@ -245,7 +245,8 @@ pub fn save_ico(d: &Design, path: &std::path::Path) -> Result<(), String> {
 
 /// Turn any picture (PNG/JPG/...) into a multi-size .ico Windows can use.
 pub fn image_to_ico(src: &str, dst: &std::path::Path) -> Result<(), String> {
-    let im = image::open(src).map_err(|e| e.to_string())?.to_rgba8();
+    // the editor's loader: SVG (rendered), the best .ico frame, photos turned upright
+    let im = crate::iconedit::load_picture(src)?;
     let s = im.width().max(im.height());
     let mut sq = RgbaImage::new(s, s);
     image::imageops::overlay(&mut sq, &im, ((s - im.width()) / 2) as i64, ((s - im.height()) / 2) as i64);
