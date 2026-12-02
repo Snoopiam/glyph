@@ -615,7 +615,7 @@ pub fn assets_dir() -> PathBuf {
 }
 
 pub fn list_assets(dir: &Path) -> Vec<PathBuf> {
-    let ok = ["png", "svg", "ico", "jpg", "jpeg", "bmp", "webp", "gif"];
+    let ok = ["png", "svg", "svgz", "ico", "jpg", "jpeg", "bmp", "webp", "gif"];
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| ok.contains(&e.to_string_lossy().to_lowercase().as_str()))).collect();
     v.sort();
     v
@@ -637,11 +637,11 @@ pub fn dedup_drops(files: Vec<PathBuf>) -> Vec<PathBuf> {
 
 /// Pictures that can go straight onto a target card (Apply As-Is converts them to .ico).
 pub fn card_droppable(f: &Path) -> bool {
-    f.extension().is_some_and(|e| ["png", "ico", "svg"].contains(&e.to_string_lossy().to_lowercase().as_str()))
+    f.extension().is_some_and(|e| ["png", "ico", "svg", "svgz"].contains(&e.to_string_lossy().to_lowercase().as_str()))
 }
 
 pub fn droppable(files: &[PathBuf]) -> (Vec<PathBuf>, usize) {
-    const EXTS: [&str; 8] = ["png", "ico", "svg", "jpg", "jpeg", "webp", "bmp", "gif"];
+    const EXTS: [&str; 9] = ["png", "ico", "svg", "svgz", "jpg", "jpeg", "webp", "bmp", "gif"];
     let (ok, bad): (Vec<PathBuf>, Vec<PathBuf>) = files.iter().cloned().partition(|f| f.is_file() && f.extension().is_some_and(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str())));
     (ok, bad.len())
 }
@@ -985,7 +985,7 @@ impl App {
             });
         });
         if import {
-            if let Some(files) = rfd::FileDialog::new().add_filter("Pictures", &["png", "svg", "ico", "jpg", "jpeg", "bmp", "webp", "gif"]).pick_files() {
+            if let Some(files) = rfd::FileDialog::new().add_filter("Pictures", &["png", "svg", "svgz", "ico", "jpg", "jpeg", "bmp", "webp", "gif"]).pick_files() {
                 self.studio_import(&files);
             }
         }

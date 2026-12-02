@@ -6,8 +6,9 @@ use image::RgbaImage;
 pub const LOGO_SVG: &[u8] = include_bytes!("../assets/glyph-logo.svg");
 pub const TITLE: &str = "Glyph — Icon Studio & Customizer for Windows";
 
-/// Outline of the "G" in the 256×256 design space (glyph-mark.svg).
-const OUTLINE: [(f32, f32); 19] = [
+/// Outline of the "G" in the 256×256 design space (glyph-mark.svg), a closed loop: the last
+/// point joins back to the first.
+const OUTLINE: [(f32, f32); 18] = [
     (104., 56.),
     (156., 56.),
     (184., 84.),
@@ -26,7 +27,6 @@ const OUTLINE: [(f32, f32); 19] = [
     (78., 176.),
     (64., 132.),
     (72., 88.),
-    (104., 56.),
 ];
 const FACETS: [[(f32, f32); 2]; 5] = [[(104., 56.), (128., 84.)], [(72., 88.), (94., 104.)], [(64., 132.), (94., 152.)], [(104., 196.), (128., 172.)], [(162., 152.), (182., 176.)]];
 
@@ -36,7 +36,8 @@ pub fn mark(ui: &mut Ui, size: f32, color: Color32) -> egui::Response {
     let k = size / 256.0;
     let at = |(x, y): (f32, f32)| -> Pos2 { pos2(r.left() + x * k, r.top() + y * k) };
     let st = Stroke::new((12.0 * k).max(1.2), color);
-    ui.painter().add(Shape::line(OUTLINE.iter().map(|p| at(*p)).collect(), st));
+    // closed, so the first corner gets a proper join instead of two butt-ended stroke ends
+    ui.painter().add(Shape::closed_line(OUTLINE.iter().map(|p| at(*p)).collect(), st));
     for [a, b] in FACETS {
         ui.painter().line_segment([at(a), at(b)], st);
     }
@@ -118,16 +119,38 @@ pub fn app_icon_texture(ctx: &egui::Context) -> TextureHandle {
     t
 }
 
+/// The facet-edge stroke as it is in glyph-logo.svg.
+const LOGO_STROKE: &str = r##"stroke="#93C5FD" stroke-width="1.5""##;
+
+/// The emblem SVG with its facet edges drawn in `color` (#rrggbb) at `width`.
+fn logo_with_stroke(color: &str, width: f32) -> String {
+    let svg = String::from_utf8_lossy(LOGO_SVG);
+    debug_assert!(svg.contains(LOGO_STROKE), "glyph-logo.svg's facet stroke changed: update LOGO_STROKE");
+    svg.replace(LOGO_STROKE, &format!(r#"stroke="{color}" stroke-width="{width}""#))
+}
+
 /// The flagship render's crisper facet edges: brighter, slightly thicker cyan strokes.
 fn bright_logo() -> String {
-    String::from_utf8_lossy(LOGO_SVG).replace(r##"stroke="#93C5FD" stroke-width="1.5""##, r##"stroke="#CFFAFE" stroke-width="2.4""##)
+    logo_with_stroke("#CFFAFE", 2.4)
+}
+
+/// Points around the n=5 squircle (the app icon's shape) inscribed in `r`.
+fn squircle_points(r: egui::Rect, steps: usize) -> Vec<Pos2> {
+    (0..steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32 * std::f32::consts::TAU;
+            let (c, s) = (t.cos(), t.sin());
+            let e = |v: f32| v.signum() * v.abs().powf(0.4); // 2/n
+            pos2(r.center().x + e(c) * r.width() / 2.0, r.center().y + e(s) * r.height() / 2.0)
+        })
+        .collect()
 }
 
 /// Sidebar badge: a mini app icon, the sapphire G on an obsidian (#18181B) squircle with a 1px
 /// metallic edge. Rendered at the screen's pixel size so it stays crisp at 28pt.
 pub fn mini_icon(ui: &mut Ui, size: f32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    let px = (size * ui.ctx().pixels_per_point() * 0.72).round() as u32;
+    let px = ((size * ui.ctx().pixels_per_point() * 0.72).round() as u32).max(1);
     let id = Id::new(("glyph_mini_g", px));
     let tex = ui.ctx().data(|d| d.get_temp::<TextureHandle>(id)).or_else(|| {
         // crop the viewBox to the G itself (64..192) so it fills the badge
@@ -137,12 +160,13 @@ pub fn mini_icon(ui: &mut Ui, size: f32) -> egui::Response {
         ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
         Some(t)
     });
-    let rad = egui::CornerRadius::same((size * 0.28) as u8);
     let p = ui.painter();
-    p.rect_filled(r, rad, Color32::from_rgb(0x18, 0x18, 0x1B));
+    // the same n=5 squircle as the app icon, not a rounded rectangle
+    let edge = squircle_points(r.shrink(0.5), 64);
+    p.add(Shape::convex_polygon(edge.clone(), Color32::from_rgb(0x18, 0x18, 0x1B), Stroke::NONE));
     // soft sapphire glow + metallic hairline (lighter on top)
     p.circle_filled(r.center(), size * 0.34, Color32::from_rgba_premultiplied(4, 40, 80, 80));
-    p.rect_stroke(r, rad, Stroke::new(1.0_f32, Color32::from_rgb(0x4A, 0x4A, 0x52)), egui::StrokeKind::Inside);
+    p.add(Shape::closed_line(edge, Stroke::new(1.0_f32, Color32::from_rgb(0x4A, 0x4A, 0x52))));
     p.line_segment([pos2(r.left() + size * 0.28, r.top() + 0.5), pos2(r.right() - size * 0.28, r.top() + 0.5)], Stroke::new(1.0_f32, Color32::from_rgb(0x8A, 0x8C, 0x96)));
     if let Some(t) = tex {
         p.image(t.id(), egui::Rect::from_center_size(r.center(), vec2(size * 0.72, size * 0.72)), egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -152,6 +176,19 @@ pub fn mini_icon(ui: &mut Ui, size: f32) -> egui::Response {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn logo_stroke_is_swapped_and_squircle_closes() {
+        let svg = super::logo_with_stroke("#123456", 3.0);
+        assert!(svg.contains(r##"stroke="#123456" stroke-width="3""##) && !svg.contains(super::LOGO_STROKE));
+        let r = eframe::egui::Rect::from_min_size(eframe::egui::pos2(0.0, 0.0), eframe::egui::vec2(28.0, 28.0));
+        let pts = super::squircle_points(r, 64);
+        assert!(pts.iter().all(|p| r.expand(0.01).contains(*p)));
+        // fuller than a circle: the 45° point sits well past the circle's 0.707
+        let d = pts[8];
+        assert!(d.x > 14.0 + 14.0 * 0.8 && d.y > 14.0 + 14.0 * 0.8, "{d:?}");
+        assert_ne!(super::OUTLINE[0], super::OUTLINE[super::OUTLINE.len() - 1], "closed_line joins the ends itself");
+    }
+
     #[test]
     fn emblem_svg_renders() {
         let img = crate::iconedit::render_svg(super::LOGO_SVG, 128).unwrap();

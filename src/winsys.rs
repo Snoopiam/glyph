@@ -378,6 +378,17 @@ pub fn lnk_icon(path: &str) -> Option<String> {
     }
 }
 
+/// The file a shortcut opens (empty for shortcuts to shell items like Control Panel).
+pub fn lnk_target(path: &str) -> Option<String> {
+    unsafe {
+        let (sl, _) = lnk_open(path, STGM_READ).ok()?;
+        let mut buf = [0u16; 1024];
+        sl.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let s = String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)]);
+        (!s.is_empty()).then_some(s)
+    }
+}
+
 fn lnk_set_icon(path: &str, icon: &str, idx: i32) -> windows::core::Result<()> {
     unsafe {
         let (sl, pf) = lnk_open(path, STGM_READWRITE)?;
