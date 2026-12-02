@@ -19,6 +19,23 @@ use std::sync::Arc;
 pub const MAX_BOARDS: usize = 12;
 const BOARD: f32 = 256.0;
 const GAP: f32 = 76.0;
+/// Artboards per row in the tidy grid, and the row pitch (name label above, 64/16 previews below).
+const COLS: usize = 4;
+const ROW: f32 = BOARD + 190.0;
+const UNDO_CAP: usize = 30;
+
+/// World position (top-left) of the k-th slot of the tidy grid.
+fn slot(k: usize) -> Vec2 {
+    vec2((k % COLS) as f32 * (BOARD + GAP), (k / COLS) as f32 * ROW)
+}
+
+/// One undo step of an artboard. Pictures are shared, so 30 steps cost little memory.
+pub struct BoardSnap {
+    src: Arc<RgbaImage>,
+    styled: Option<Arc<RgbaImage>>,
+    prep: Prep,
+    style: Option<Style>,
+}
 
 /// What can be dragged from the Assets tree onto the canvas.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,15 +48,21 @@ pub enum AssetRef {
 /// One artboard: a source picture, its own adjustments, styled result and variations.
 pub struct Board {
     pub id: u64,
-    pub src: RgbaImage,
+    pub src: Arc<RgbaImage>,
     pub name: String,
     pub target: Option<String>,
     pub prep: Prep,
     pub before: Option<RgbaImage>,
-    pub after: Option<RgbaImage>,
+    pub after: Option<Arc<RgbaImage>>,
+    /// The style of `after`, if any.
+    pub style: Option<Style>,
+    /// Top-left on the canvas, in world units (artboards are 256 wide).
+    pub pos: Vec2,
+    undo: Vec<BoardSnap>,
+    redo: Vec<BoardSnap>,
     /// before/after with the finishing touches (shadow): what gets shown, exported and applied
     pub out: Option<RgbaImage>,
-    pub history: Vec<(RgbaImage, Style)>,
+    pub history: Vec<(Arc<RgbaImage>, Style)>,
     pub sel: bool,
     pub gen_prep: Option<Prep>,
     busy: Option<Receiver<Result<RgbaImage, String>>>,
@@ -51,8 +74,42 @@ pub struct Board {
 }
 
 impl Board {
-    fn new(id: u64, src: RgbaImage, name: String, target: Option<String>) -> Board {
-        Board { id, src, name, target, prep: Prep::default(), before: None, after: None, out: None, history: vec![], sel: true, gen_prep: None, busy: None, last_prep: None, stale: true, tex: vec![], hist_tex: vec![], version: 0 }
+    fn new(id: u64, src: RgbaImage, name: String, target: Option<String>, pos: Vec2) -> Board {
+        Board { id, src: Arc::new(src), name, target, prep: Prep::default(), before: None, after: None, style: None, pos, undo: vec![], redo: vec![], out: None, history: vec![], sel: true, gen_prep: None, busy: None, last_prep: None, stale: true, tex: vec![], hist_tex: vec![], version: 0 }
+    }
+
+    fn snap(&self) -> BoardSnap {
+        BoardSnap { src: self.src.clone(), styled: self.after.clone(), prep: self.prep.clone(), style: self.style }
+    }
+
+    /// Remember the current state before an edit (a new edit drops the redo steps).
+    pub fn push_undo(&mut self) {
+        self.undo.push(self.snap());
+        if self.undo.len() > UNDO_CAP {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn restore(&mut self, s: BoardSnap) {
+        (self.src, self.after, self.prep, self.style) = (s.src, s.styled, s.prep, s.style);
+        self.last_prep = None; // the source may have changed too: always re-run preprocess
+        self.stale = true;
+        self.refresh();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(s) = self.undo.pop() else { return false };
+        self.redo.push(self.snap());
+        self.restore(s);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(s) = self.redo.pop() else { return false };
+        self.undo.push(self.snap());
+        self.restore(s);
+        true
     }
 
     /// Re-run pre-processing / finishing when something changed. No textures (works headless).
@@ -64,16 +121,22 @@ impl Board {
             self.stale = true;
         }
         if self.stale {
-            self.out = self.after.as_ref().or(self.before.as_ref()).map(|i| iconedit::finish(i, &self.prep));
+            self.out = self.after.as_deref().or(self.before.as_ref()).map(|i| iconedit::finish(i, &self.prep));
         }
     }
 
     fn accept(&mut self, img: RgbaImage, style: Style) {
+        let img = Arc::new(img);
         self.history.insert(0, (img.clone(), style));
         self.history.truncate(8);
         self.hist_tex.clear();
         self.after = Some(img);
+        self.style = Some(style);
         self.stale = true;
+    }
+
+    fn world_rect(&self) -> Rect {
+        Rect::from_min_size(self.pos.to_pos2(), vec2(BOARD, BOARD))
     }
 }
 
@@ -96,15 +159,19 @@ pub struct Studio {
     pub backdrop: usize,
     pub auto_generate: bool,
     pub show_before: bool,
-    pub tool: usize, // 0 select, 1 scale/padding
+    pub tool: usize, // 0 select (the only tool: padding lives in Live Adjustments and the corner handles)
     pub pan: Vec2,
     pub zoom: f32,
     pub tree_query: String,
     pub apply_open: bool,
     pub apply_query: String,
     pub apply_sel: Option<String>,
-    fitted: Option<(usize, Vec2)>,
-    scaling: bool,
+    /// Auto-fit happened for the current set of artboards (only on first open; then the Fit button).
+    fitted: bool,
+    /// Dragging artboards around the canvas.
+    moving: bool,
+    /// A slider / handle edit began: snapshot the selection before its first change.
+    edit_armed: bool,
     next_id: u64,
     assets: Option<Vec<PathBuf>>,
     asset_tex: HashMap<PathBuf, Option<TextureHandle>>,
@@ -137,8 +204,9 @@ impl Default for Studio {
             apply_open: false,
             apply_query: String::new(),
             apply_sel: None,
-            fitted: None,
-            scaling: false,
+            fitted: false,
+            moving: false,
+            edit_armed: false,
             next_id: 1,
             assets: None,
             asset_tex: HashMap::new(),
@@ -176,7 +244,10 @@ impl Studio {
             self.boards.remove(0);
         }
         self.apply_sel = target.clone();
-        self.boards.push(Board::new(self.next_id, img, name, target));
+        // the first grid slot no artboard (moved or not) covers
+        let room = vec2(GAP / 2.0 - 1.0, (ROW - BOARD) / 2.0 - 1.0);
+        let pos = (0..).map(slot).find(|p| !self.boards.iter().any(|b| b.world_rect().expand2(room).intersects(Rect::from_min_size(p.to_pos2(), vec2(BOARD, BOARD))))).unwrap_or_default();
+        self.boards.push(Board::new(self.next_id, img, name, target, pos));
         self.next_id += 1;
         self.focus = self.boards.len() - 1;
     }
@@ -184,8 +255,39 @@ impl Studio {
     pub fn remove(&mut self, i: usize) {
         if i < self.boards.len() {
             self.boards.remove(i);
+            // the focused artboard keeps focus when one before it goes
+            if i < self.focus {
+                self.focus -= 1;
+            }
             self.focus = self.focus.min(self.boards.len().saturating_sub(1));
         }
+    }
+
+    /// Re-pack every artboard into the tidy grid, in order.
+    pub fn tidy(&mut self) {
+        for (k, b) in self.boards.iter_mut().enumerate() {
+            b.pos = slot(k);
+        }
+    }
+
+    pub fn snap_selected(&mut self) {
+        for b in self.boards.iter_mut().filter(|b| b.sel) {
+            b.push_undo();
+        }
+    }
+
+    /// Undo / redo one step on every selected artboard that has one. True if anything changed.
+    pub fn undo_selected(&mut self) -> bool {
+        self.boards.iter_mut().filter(|b| b.sel).fold(false, |any, b| b.undo() | any)
+    }
+    pub fn redo_selected(&mut self) -> bool {
+        self.boards.iter_mut().filter(|b| b.sel).fold(false, |any, b| b.redo() | any)
+    }
+    pub fn can_undo(&self) -> bool {
+        self.boards.iter().any(|b| b.sel && !b.undo.is_empty())
+    }
+    pub fn can_redo(&self) -> bool {
+        self.boards.iter().any(|b| b.sel && !b.redo.is_empty())
     }
 
     /// The picture that gets exported/applied from the focused artboard.
@@ -214,6 +316,7 @@ impl Studio {
         for &i in idx {
             let b = self.boards.get_mut(i).ok_or("No such artboard")?;
             let img = prov.stylize(b.before.as_ref().ok_or("Nothing to style")?, &req)?;
+            b.push_undo();
             b.gen_prep = Some(b.prep.clone());
             b.accept(img, req.style);
             b.refresh();
@@ -228,6 +331,7 @@ impl Studio {
         let req = self.request();
         for b in self.boards.iter_mut().filter(|b| b.sel && b.busy.is_none()) {
             let Some(src) = b.before.clone() else { continue };
+            b.push_undo();
             let (prov, req) = (self.provider.clone(), req.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -241,10 +345,13 @@ impl Studio {
     /// Back to the original icon: no style, default adjustments (history is kept).
     pub fn reset_selected(&mut self) {
         for b in self.boards.iter_mut().filter(|b| b.sel) {
+            b.push_undo();
             b.prep = Prep::default();
             b.after = None;
+            b.style = None;
             b.gen_prep = None;
             b.stale = true;
+            b.refresh();
         }
     }
 
@@ -294,7 +401,7 @@ impl Studio {
                     .iter()
                     .enumerate()
                     .map(|(k, (im, _))| {
-                        let t = imageops::resize(im, 64, 64, imageops::FilterType::Triangle);
+                        let t = imageops::resize(&**im, 64, 64, imageops::FilterType::Triangle);
                         ctx.load_texture(format!("ab{}h{k}", b.id), egui::ColorImage::from_rgba_unmultiplied([64, 64], t.as_raw()), egui::TextureOptions::LINEAR)
                     })
                     .collect();
@@ -323,16 +430,23 @@ impl Studio {
 
     // ---------------------------------------------------------------- canvas geometry
 
-    fn world_rect(i: usize) -> Rect {
-        Rect::from_min_size(pos2(i as f32 * (BOARD + GAP), 0.0), vec2(BOARD, BOARD))
+    fn world_rect(&self, i: usize) -> Rect {
+        self.boards[i].world_rect()
     }
 
     /// Zoom and pan so every artboard (with its label and previews) fits the view.
     fn fit(&mut self, view: Vec2) {
-        let n = self.boards.len().max(1) as f32;
-        let (w, top, bottom) = (n * (BOARD + GAP) - GAP, -40.0, BOARD + 130.0);
-        self.zoom = ((view.x - 48.0) / w).min((view.y - 190.0) / (bottom - top)).clamp(0.25, 1.25);
-        self.pan = view / 2.0 - vec2(w / 2.0, (top + bottom) / 2.0) * self.zoom + vec2(0.0, 10.0);
+        let all = self.boards.iter().map(|b| b.world_rect()).reduce(|a, b| a.union(b)).unwrap_or(Rect::from_min_size(Pos2::ZERO, vec2(BOARD, BOARD)));
+        let (left, right, top, bottom) = (all.left(), all.right(), all.top() - 40.0, all.bottom() + 130.0);
+        self.zoom = ((view.x - 48.0) / (right - left)).min((view.y - 190.0) / (bottom - top)).clamp(0.25, 1.25);
+        self.pan = view / 2.0 - vec2((left + right) / 2.0, (top + bottom) / 2.0) * self.zoom + vec2(0.0, 10.0);
+    }
+
+    /// 100% zoom, centred on the focused artboard (or the middle of the artboards).
+    fn zoom_100(&mut self, view: Vec2) {
+        self.zoom = 1.0;
+        let c = self.cur().map(|b| b.world_rect().center()).or_else(|| self.boards.iter().map(|b| b.world_rect()).reduce(|a, b| a.union(b)).map(|r| r.center())).unwrap_or(Pos2::ZERO);
+        self.pan = view / 2.0 - c.to_vec2();
     }
 
     fn zoom_at(&mut self, origin: Pos2, at: Pos2, factor: f32) {
@@ -723,8 +837,12 @@ impl App {
         let painter = ui.painter().with_clip_rect(rect);
         let bg = if p.dark { Color32::from_rgb(0x0C, 0x0C, 0x0E) } else { Color32::from_rgb(0xE9, 0xE9, 0xEE) };
         painter.rect(rect, p.r(), bg, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
-        if st.fitted != Some((st.boards.len(), rect.size())) {
-            st.fitted = Some((st.boards.len(), rect.size()));
+        // fit once when artboards first appear; after that only the Fit button moves the view, so a
+        // window resize or panel toggle never undoes the user's own pan / zoom
+        if st.boards.is_empty() {
+            st.fitted = false;
+        } else if !st.fitted {
+            st.fitted = true;
             st.fit(rect.size());
         }
         // dot grid that moves with the canvas
@@ -755,8 +873,15 @@ impl App {
             }
         }
         let to_screen = |st: &Studio, w: Rect| Rect::from_min_size(rect.min + st.pan + w.min.to_vec2() * st.zoom, w.size() * st.zoom);
-        let hit = |st: &Studio, pt: Pos2| (0..st.boards.len()).find(|&i| to_screen(st, Studio::world_rect(i)).expand(4.0).contains(pt));
-        // pointer: click selects (Ctrl/Shift adds), drag pans or (Scale tool) changes padding
+        // an artboard is grabbed by its body or its name label just above it (topmost first)
+        let hit = |st: &Studio, pt: Pos2| {
+            (0..st.boards.len()).rev().find(|&i| {
+                let r = to_screen(st, st.world_rect(i));
+                Rect::from_min_max(r.min - vec2(0.0, 24.0), r.max).expand(4.0).contains(pt)
+            })
+        };
+        // pointer: click selects (Ctrl/Shift adds); drag on an artboard moves it (with the rest of the
+        // selection), drag on empty canvas or with the middle button pans
         let mods = ui.input(|i| i.modifiers);
         if resp.clicked() {
             if let Some(pt) = resp.interact_pointer_pos() {
@@ -782,8 +907,8 @@ impl App {
         }
         if resp.drag_started() {
             let on = resp.interact_pointer_pos().and_then(|pt| hit(st, pt));
-            st.scaling = st.tool == 1 && on.is_some() && !resp.dragged_by(egui::PointerButton::Middle);
-            if let (true, Some(i)) = (st.scaling, on) {
+            st.moving = st.tool == 0 && on.is_some() && !resp.dragged_by(egui::PointerButton::Middle);
+            if let (true, Some(i)) = (st.moving, on) {
                 if !st.boards[i].sel {
                     for b in &mut st.boards {
                         b.sel = false;
@@ -795,39 +920,64 @@ impl App {
         }
         if resp.dragged() {
             let d = resp.drag_delta();
-            if st.scaling {
+            if st.moving {
+                let z = st.zoom;
                 for b in st.boards.iter_mut().filter(|b| b.sel) {
-                    b.prep.scale = (b.prep.scale - d.y * 0.003).clamp(0.5, 1.0);
+                    b.pos += d / z;
                 }
             } else {
                 st.pan += d;
             }
         }
         if resp.drag_stopped() {
-            st.scaling = false;
+            st.moving = false;
         }
-        resp.clone().on_hover_cursor(if st.scaling || (st.tool == 1 && resp.hover_pos().and_then(|pt| hit(st, pt)).is_some()) {
-            egui::CursorIcon::ResizeVertical
-        } else if resp.dragged() {
+        let over_board = resp.hover_pos().and_then(|pt| hit(st, pt)).is_some();
+        resp.clone().on_hover_cursor(if resp.dragged() {
             egui::CursorIcon::Grabbing
+        } else if over_board {
+            egui::CursorIcon::Grab
         } else {
             egui::CursorIcon::Default
         });
-        // keyboard: V / S tools, Ctrl+A select all, Delete removes selected artboards
+        // keyboard: V select, Ctrl+A select all, Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z undo-redo, Delete closes
         if !ui.ctx().wants_keyboard_input() {
+            let (mut undo, mut redo) = (false, false);
             ui.input(|i| {
-                if i.key_pressed(Key::V) {
+                // plain V only: Ctrl+V (paste) must not switch tools
+                if i.key_pressed(Key::V) && !i.modifiers.any() {
                     st.tool = 0;
-                }
-                if i.key_pressed(Key::S) && !i.modifiers.ctrl {
-                    st.tool = 1;
                 }
                 if i.modifiers.command && i.key_pressed(Key::A) {
                     for b in &mut st.boards {
                         b.sel = true;
                     }
                 }
+                if i.modifiers.command && (i.key_pressed(Key::Y) || (i.modifiers.shift && i.key_pressed(Key::Z))) {
+                    redo = true;
+                } else if i.modifiers.command && i.key_pressed(Key::Z) {
+                    undo = true;
+                }
             });
+            // canvas zoom: Ctrl +/= (numpad + too), Ctrl -, Ctrl 0 fit, Ctrl 1 100%. Consumed here so
+            // egui's own keyboard zoom (which would rescale the whole UI) never sees them
+            let zoom_key = ui.input_mut(|i| {
+                let mut hit = |k| i.consume_key(egui::Modifiers::COMMAND, k);
+                [(Key::Equals, 1), (Key::Plus, 1), (Key::Minus, 2), (Key::Num0, 3), (Key::Num1, 4)].into_iter().find(|&(k, _)| hit(k)).map(|(_, a)| a)
+            });
+            match zoom_key {
+                Some(1) => st.zoom_at(rect.min, rect.center(), 1.2),
+                Some(2) => st.zoom_at(rect.min, rect.center(), 1.0 / 1.2),
+                Some(3) => st.fit(rect.size()),
+                Some(4) => st.zoom_100(rect.size()),
+                _ => {}
+            }
+            if undo {
+                st.undo_selected();
+            }
+            if redo {
+                st.redo_selected();
+            }
             if ui.input(|i| i.key_pressed(Key::Delete)) {
                 for i in (0..st.boards.len()).rev().filter(|&i| st.boards[i].sel) {
                     acts.push(CanvasAct::Remove(i));
@@ -838,9 +988,28 @@ impl App {
         // artboards
         let hover = ui.ctx().pointer_hover_pos();
         for i in 0..st.boards.len() {
-            let r = to_screen(st, Studio::world_rect(i));
+            let r = to_screen(st, st.world_rect(i));
             if !r.expand2(vec2(40.0, 140.0)).intersects(rect) {
                 continue;
+            }
+            // corner handles of a selected artboard resize the icon's padding (Prep::scale), live
+            if st.boards[i].sel {
+                let id = st.boards[i].id;
+                for (k, c) in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()].into_iter().enumerate() {
+                    let cursor = if k == 0 || k == 3 { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw };
+                    let h = ui.interact(Rect::from_center_size(c, vec2(14.0, 14.0)), Id::new(("ab_corner", id, k)), Sense::drag()).on_hover_cursor(cursor);
+                    if h.drag_started() {
+                        st.boards[i].push_undo();
+                        st.focus = i;
+                    }
+                    if h.dragged() {
+                        // outward along the diagonal grows the icon: a full half-diagonal drag = +100%
+                        let along = h.drag_delta().dot((c - r.center()).normalized());
+                        let b = &mut st.boards[i];
+                        b.prep.scale = (b.prep.scale + along / (r.width() * std::f32::consts::FRAC_1_SQRT_2)).clamp(0.5, 1.0);
+                        b.refresh();
+                    }
+                }
             }
             let b = &st.boards[i];
             let focused = i == st.focus && b.sel;
@@ -869,10 +1038,12 @@ impl App {
                 painter.rect_filled(chip, CornerRadius::same(5), p.accent);
                 painter.galley(chip.min + vec2(7.0, 3.0), g, Color32::WHITE);
             }
-            // live 64 / 16 previews at real on-screen size
+            // live 64 / 16 previews at real on-screen size; zoomed far out they'd run into the next
+            // artboard's (labels merging into "1664px"), so they hide below ~130px artboards
             let y = r.bottom() + 34.0;
             let mut x = r.left();
-            for (k, (s, tile)) in [(64.0, 80.0), (16.0, 32.0)].into_iter().enumerate() {
+            let strip: &[(f32, f32)] = if r.width() < 130.0 { &[] } else { &[(64.0, 80.0), (16.0, 32.0)] };
+            for (k, &(s, tile)) in strip.iter().enumerate() {
                 let tr = Rect::from_min_size(pos2(x, y + 80.0 - tile), vec2(tile, tile));
                 backdrop(&painter.with_clip_rect(tr.intersect(rect)), tr, st.backdrop, 8.0);
                 painter.rect_stroke(tr, CornerRadius::ZERO, Stroke::new(1.0_f32, p.line), StrokeKind::Outside);
@@ -916,9 +1087,10 @@ impl App {
 
         // floating tool pill (top)
         let any = st.selected() > 0;
-        let tools: [(&str, &str, bool, bool, &str); 4] = [
+        let tools: [(&str, &str, bool, bool, &str); 5] = [
             (ph::CURSOR, "Select", st.tool == 0, true, ""),
-            (ph::ARROWS_OUT_SIMPLE, "Scale", st.tool == 1, true, "editor.adjust scale="),
+            (ph::ARROW_U_UP_LEFT, "Undo", false, st.can_undo(), ""),
+            (ph::ARROW_U_UP_RIGHT, "Redo", false, st.can_redo(), ""),
             (ph::ARROW_COUNTER_CLOCKWISE, "Reset", false, any, ""),
             (ph::EXPORT, "Export .ICO", false, any, "editor.export format=ico scope=selected path="),
         ];
@@ -940,9 +1112,10 @@ impl App {
             painter.text(br.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, *icon, f(17.0), c);
             painter.text(br.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, *label, f(11.0), if *on { p.accent } else { p.sub });
             let hint = match k {
-                0 => "Select (V)",
-                1 => "Drag up/down on artboard to resize icon padding (S)",
-                2 => "Clear the style and adjustments on the selected artboards (back to the original icon)",
+                0 => "Select and move artboards (V). Drag a corner handle to resize the icon's padding",
+                1 => "Undo on the selected artboards (Ctrl+Z)",
+                2 => "Redo on the selected artboards (Ctrl+Y or Ctrl+Shift+Z)",
+                3 => "Clear the style and adjustments on the selected artboards (back to the original icon)",
                 _ => "Export the selected artboards as .ico",
             };
             if theme::code_hint(r.on_hover_text(hint), code).clicked() && *enabled {
@@ -951,14 +1124,19 @@ impl App {
         }
         match tool_hit {
             Some(0) => st.tool = 0,
-            Some(1) => st.tool = 1,
-            Some(2) => st.reset_selected(),
-            Some(3) => acts.push(CanvasAct::ExportIco),
+            Some(1) => {
+                st.undo_selected();
+            }
+            Some(2) => {
+                st.redo_selected();
+            }
+            Some(3) => st.reset_selected(),
+            Some(4) => acts.push(CanvasAct::ExportIco),
             _ => {}
         }
 
         // status pill (bottom): zoom, counts, before/after, backdrop
-        let bar = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 30.0), vec2(470.0, 36.0));
+        let bar = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 30.0), vec2(540.0, 36.0));
         painter.rect(bar, CornerRadius::same(18), p.card, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
         let mut x = bar.left() + 10.0;
         let mut btn = |painter: &egui::Painter, w: f32, text: String, on: bool, id: &str, hint: &str| -> bool {
@@ -972,17 +1150,21 @@ impl App {
             r.clicked()
         };
         let center = rect.center();
-        if btn(&painter, 26.0, ph::MINUS.into(), false, "zo", "Zoom out") {
+        if btn(&painter, 26.0, ph::MINUS.into(), false, "zo", "Zoom out (Ctrl+-)") {
             st.zoom_at(rect.min, center, 1.0 / 1.2);
         }
         let zl = format!("{:.0}%", st.zoom * 100.0);
-        if btn(&painter, 52.0, zl, false, "z100", "Actual size") {
-            st.zoom_at(rect.min, center, 1.0 / st.zoom);
+        if btn(&painter, 52.0, zl, false, "z100", "Actual size, centred on the focused artboard (Ctrl+1)") {
+            st.zoom_100(rect.size());
         }
-        if btn(&painter, 26.0, ph::PLUS.into(), false, "zi", "Zoom in") {
+        if btn(&painter, 26.0, ph::PLUS.into(), false, "zi", "Zoom in (Ctrl+= or Ctrl++; Ctrl+wheel zooms at the pointer)") {
             st.zoom_at(rect.min, center, 1.2);
         }
-        if btn(&painter, 46.0, format!("{} Fit", ph::CORNERS_OUT), false, "fit", "Fit all artboards in view") {
+        if btn(&painter, 46.0, format!("{} Fit", ph::CORNERS_OUT), false, "fit", "Fit all artboards in view (Ctrl+0)") {
+            st.fit(rect.size());
+        }
+        if btn(&painter, 66.0, format!("{} Tidy", ph::SQUARES_FOUR), false, "tidy", "Tidy grid: re-pack the artboards into neat rows") {
+            st.tidy();
             st.fit(rect.size());
         }
         let n = st.boards.len();
@@ -1120,7 +1302,7 @@ impl App {
                             let (r, resp) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
                             backdrop(&ui.painter().with_clip_rect(r), r, 0, 6.0);
                             ui.painter().image(t.id(), r.shrink(3.0), UV, Color32::WHITE);
-                            let sel = b.after.as_ref() == Some(&b.history[k].0);
+                            let sel = b.after.as_ref().is_some_and(|a| Arc::ptr_eq(a, &b.history[k].0));
                             ui.painter().rect_stroke(r, CornerRadius::same(6), Stroke::new(if sel { 2.0_f32 } else { 1.0_f32 }, if sel { p.accent } else { p.line }), StrokeKind::Inside);
                             if resp.on_hover_text(b.history[k].1.name()).clicked() {
                                 pick = Some(k);
@@ -1128,7 +1310,9 @@ impl App {
                         }
                     });
                     if let Some(k) = pick {
+                        b.push_undo();
                         b.after = Some(b.history[k].0.clone());
+                        b.style = Some(b.history[k].1);
                         b.stale = true;
                     }
                 }
@@ -1136,7 +1320,9 @@ impl App {
                 let has_board = st.cur().is_some();
                 if section_head(ui, ph::LIGHTNING, "LIVE ADJUSTMENTS", "Instant · no Generate needed", has_board.then_some("Reset")) {
                     for b in st.boards.iter_mut().filter(|b| b.sel) {
+                        b.push_undo();
                         b.prep = Prep::default();
+                        b.refresh();
                     }
                 }
                 let Some(old) = st.cur().map(|b| b.prep.clone()) else {
@@ -1144,14 +1330,18 @@ impl App {
                     return;
                 };
                 let mut np = old.clone();
+                // one undo step per slider gesture: armed when the drag (or a click / key press on
+                // the slider) starts, taken just before the first change it makes
+                let starts = |r: egui::Response| r.drag_started() || (r.changed() && !r.dragged());
+                let mut arm = false;
                 ui.label(btxt("Padding / scale", 12.5, p.text));
-                theme::slider(ui, &mut np.scale, 0.5..=1.0, true);
+                arm |= starts(theme::slider(ui, &mut np.scale, 0.5..=1.0, true));
                 ui.label(btxt("Corner radius", 12.5, p.text));
-                theme::slider(ui, &mut np.radius, 0.0..=1.0, true);
+                arm |= starts(theme::slider(ui, &mut np.radius, 0.0..=1.0, true));
                 ui.label(btxt("Drop shadow", 12.5, p.text));
-                theme::slider(ui, &mut np.shadow, 0.0..=1.0, true);
+                arm |= starts(theme::slider(ui, &mut np.shadow, 0.0..=1.0, true));
                 ui.label(btxt("Accent tint", 12.5, p.text));
-                theme::slider(ui, &mut np.tint, 0.0..=1.0, true);
+                arm |= starts(theme::slider(ui, &mut np.tint, 0.0..=1.0, true));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for a in theme::ACCENTS {
@@ -1161,6 +1351,7 @@ impl App {
                             ui.painter().circle_stroke(r.center(), 11.0, Stroke::new(2.0_f32, p.text));
                         }
                         if resp.clicked() {
+                            arm = true;
                             np.tint_color = a;
                             st.accent = a;
                             if np.tint == 0.0 {
@@ -1173,7 +1364,7 @@ impl App {
                 for (label, v) in [("Squircle mask", &mut np.squircle), ("Remove background", &mut rm)] {
                     ui.horizontal(|ui| {
                         ui.label(txt(label, 12.5, p.text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| toggle(ui, v));
+                        arm |= ui.with_layout(Layout::right_to_left(Align::Center), |ui| toggle(ui, v)).inner.changed();
                     });
                 }
                 if rm != (np.bg_mode != BgRemoveMode::Off) {
@@ -1183,16 +1374,21 @@ impl App {
                     // the board re-runs preprocess (Board::refresh) whenever its Prep differs
                     let mut m = (np.bg_mode == BgRemoveMode::GlobalKey) as usize;
                     if theme::segmented(ui, &mut m, &[("", "Corners"), ("", "Global key")]) {
+                        arm = true;
                         np.bg_mode = [BgRemoveMode::AutoCorners, BgRemoveMode::GlobalKey][m];
                     }
                     ui.label(btxt("Tolerance", 12.5, p.text));
-                    theme::slider(ui, &mut np.bg_tolerance, 0.0..=1.0, true);
+                    arm |= starts(theme::slider(ui, &mut np.bg_tolerance, 0.0..=1.0, true));
                     ui.label(btxt("Feather", 12.5, p.text));
-                    theme::slider(ui, &mut np.bg_feather, 0.0..=1.0, true);
+                    arm |= starts(theme::slider(ui, &mut np.bg_feather, 0.0..=1.0, true));
                 }
+                st.edit_armed |= arm;
                 if np != old {
                     if let Some(b) = st.cur_mut() {
                         b.sel = true;
+                    }
+                    if std::mem::take(&mut st.edit_armed) {
+                        st.snap_selected();
                     }
                     st.spread(&old, &np);
                 }
@@ -1455,7 +1651,7 @@ mod tests {
         s.set_source(img(2), "b".into(), None);
         for b in &mut s.boards {
             b.prep.shadow = 0.5;
-            b.after = Some(img(9));
+            b.after = Some(Arc::new(img(9)));
         }
         s.boards[0].sel = true;
         s.boards[1].sel = false;
@@ -1520,6 +1716,105 @@ mod tests {
         assert_eq!(s.boards.len(), 2, "each dropped picture opens as an artboard");
         assert_eq!(list_assets(&dir).len(), 2, "listed under Imported");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn undo_redo_restores_prep_and_style_per_artboard_and_caps_at_30() {
+        let mut s = Studio::default();
+        s.set_source(img(1), "a".into(), None);
+        s.set_source(img(2), "b".into(), None);
+        for b in &mut s.boards {
+            b.sel = true;
+        }
+        s.snap_selected();
+        s.boards[0].prep.shadow = 0.7;
+        s.boards[1].prep.radius = 0.3;
+        s.stylize_boards(&[0]).unwrap(); // a generate is its own undo step
+        assert!(s.boards[0].after.is_some() && s.can_undo());
+        assert!(s.undo_selected());
+        assert!(s.boards[0].after.is_none() && s.boards[0].style.is_none() && s.boards[0].prep.shadow == 0.7, "undid the style only");
+        assert!(s.undo_selected());
+        assert_eq!((s.boards[0].prep.shadow, s.boards[1].prep.radius), (0.0, 0.0), "both selected artboards back");
+        assert!(s.redo_selected());
+        assert_eq!((s.boards[0].prep.shadow, s.boards[1].prep.radius), (0.7, 0.3));
+        assert!(s.redo_selected() && s.boards[0].after.is_some(), "the style comes back too");
+        assert!(!s.can_redo());
+        // a new edit drops the redo steps; only the last 30 are kept
+        s.boards[1].sel = false;
+        for k in 0..40 {
+            s.boards[0].push_undo();
+            s.boards[0].prep.tint = k as f32 / 100.0;
+        }
+        assert_eq!(s.boards[0].undo.len(), UNDO_CAP);
+        s.boards[0].undo();
+        assert_eq!(s.boards[0].prep.tint, 0.38);
+        assert_eq!(s.boards[0].out.as_ref().map(|o| o.width()), Some(iconedit::WORK), "picture rebuilt on restore");
+    }
+
+    #[test]
+    fn removing_an_earlier_artboard_keeps_focus_on_the_same_one() {
+        let mut s = Studio::default();
+        for k in 0..4 {
+            s.set_source(img(k), format!("b{k}"), None);
+        }
+        s.focus = 2;
+        s.remove(0);
+        assert_eq!(s.cur().unwrap().name, "b2", "focus follows its artboard");
+        s.remove(s.focus);
+        assert_eq!(s.focus, 1);
+        s.remove(1);
+        s.remove(0);
+        assert_eq!((s.boards.len(), s.focus), (0, 0));
+    }
+
+    #[test]
+    fn new_artboards_fill_a_wrapped_grid_and_tidy_repacks() {
+        let mut s = Studio::default();
+        for k in 0..6 {
+            s.set_source(img(k), format!("b{k}"), None);
+        }
+        assert_eq!(s.boards[3].pos, slot(3));
+        assert_eq!(s.boards[4].pos, vec2(0.0, ROW), "the 5th artboard starts a new row");
+        // a dragged artboard keeps its place, and the next one takes the slot it freed
+        s.boards[1].pos = vec2(2000.0, 1500.0);
+        s.set_source(img(9), "new".into(), None);
+        assert_eq!(s.boards[6].pos, slot(1));
+        assert_eq!(s.boards[1].pos, vec2(2000.0, 1500.0));
+        // no two artboards (with their labels and previews) overlap
+        for a in 0..s.boards.len() {
+            for b in a + 1..s.boards.len() {
+                assert!(!s.boards[a].world_rect().intersects(s.boards[b].world_rect()));
+            }
+        }
+        s.tidy();
+        assert!((0..s.boards.len()).all(|k| s.boards[k].pos == slot(k)));
+    }
+
+    #[test]
+    fn zoom_100_centres_the_focused_artboard() {
+        let mut s = Studio::default();
+        for k in 0..6 {
+            s.set_source(img(k), format!("b{k}"), None);
+        }
+        s.focus = 5;
+        s.zoom = 0.4;
+        let view = vec2(900.0, 700.0);
+        s.zoom_100(view);
+        let c = s.pan + s.boards[5].world_rect().center().to_vec2() * s.zoom;
+        assert_eq!((s.zoom, c), (1.0, view / 2.0));
+    }
+
+    #[test]
+    fn wheel_zoom_keeps_the_point_under_the_pointer() {
+        let mut s = Studio { zoom: 0.6, pan: vec2(40.0, 25.0), ..Default::default() };
+        let (origin, at) = (pos2(300.0, 80.0), pos2(780.0, 450.0));
+        let world = (at - origin - s.pan) / s.zoom;
+        for f in [1.2, 1.2, 1.0 / 1.2, 3.0] {
+            s.zoom_at(origin, at, f);
+            let back = origin + s.pan + world * s.zoom;
+            assert!((back - at).length() < 1e-3, "pointer drifted to {back:?} at zoom {}", s.zoom);
+        }
+        assert!(s.zoom <= 3.0, "clamped");
     }
 
     #[test]
