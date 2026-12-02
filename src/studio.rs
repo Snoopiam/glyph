@@ -735,9 +735,17 @@ fn footer_button(ui: &mut Ui, primary: bool, icon: &str, label: &str) -> egui::R
     let on = ui.is_enabled();
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
     let hov = resp.hovered() && on;
-    let (fill, fg) = if primary { (if hov { theme::lerp(p.accent, Color32::WHITE, 0.12) } else { p.accent }, p.on_accent) } else { (if hov { p.card_hi } else { p.card }, p.text) };
-    ui.painter().rect(r, p.rs(), if on { fill } else { fill.gamma_multiply(0.5) }, if primary { Stroke::NONE } else { Stroke::new(1.0_f32, p.line) }, StrokeKind::Inside);
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{icon}  {label}"), theme::bf(13.5), if on { fg } else { fg.gamma_multiply(0.45) });
+    // disabled: neutral fill + muted text for every accent (a faded accent bar with faded on_accent
+    // text vanished on bright accents)
+    let (fill, fg, stroke) = if !on {
+        (p.card_hi, p.sub, Stroke::new(1.0_f32, p.line))
+    } else if primary {
+        (if hov { theme::lerp(p.accent, Color32::WHITE, 0.12) } else { p.accent }, p.on_accent, Stroke::NONE)
+    } else {
+        (if hov { p.card_hi } else { p.card }, p.text, Stroke::new(1.0_f32, p.line))
+    };
+    ui.painter().rect(r, p.rs(), fill, stroke, StrokeKind::Inside);
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{icon}  {label}"), theme::bf(13.5), fg);
     resp
 }
 

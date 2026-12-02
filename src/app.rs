@@ -335,6 +335,8 @@ pub struct App {
     guard_running: bool,
     live_running: bool,
     history: History,
+    /// Sidebar state for this Icon Editor visit (None outside it); never saved
+    editor_side: Option<bool>,
 }
 
 impl App {
@@ -432,6 +434,7 @@ impl App {
             guard_running: false,
             live_running: false,
             history: History::default(),
+            editor_side: None,
         }
         .start_on(std::env::args().skip_while(|a| a != "--page").nth(1));
         if app.catalog_rx.is_none() {
@@ -866,9 +869,13 @@ impl App {
         theme::code_hint(resp, code).clicked()
     }
 
+    fn side_collapsed(&self) -> bool {
+        self.editor_side.unwrap_or(self.store.settings.sidebar_collapsed)
+    }
+
     fn sidebar(&mut self, ctx: &egui::Context) {
         let p = p();
-        let collapsed = self.store.settings.sidebar_collapsed;
+        let collapsed = self.side_collapsed();
         egui::SidePanel::left("side")
             .exact_width(if collapsed { 76.0 } else { 224.0 })
             .resizable(false)
@@ -958,8 +965,12 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let ic = if collapsed { ph::SIDEBAR } else { ph::SIDEBAR_SIMPLE };
                             if theme::button(ui, Kind::Ghost, ic, "").on_hover_text(if collapsed { "Expand sidebar" } else { "Collapse sidebar" }).clicked() {
-                                self.store.settings.sidebar_collapsed = !collapsed;
-                                self.store.save();
+                                if self.editor_side.is_some() {
+                                    self.editor_side = Some(!collapsed); // this visit only
+                                } else {
+                                    self.store.settings.sidebar_collapsed = !collapsed;
+                                    self.store.save();
+                                }
                             }
                         });
                     });
@@ -1684,7 +1695,7 @@ impl App {
         // pending changes bar
         if !self.pending.is_empty() {
             // centred on the page area: half the sidebar to the right, half the QuickLook panel to the left
-            let side = if self.store.settings.sidebar_collapsed { 76.0 } else { 224.0 };
+            let side = if self.side_collapsed() { 76.0 } else { 224.0 };
             let ql = if matches!(self.page, Page::FileTypes | Page::Windows | Page::Apps | Page::LiveFolders | Page::Profiles) { 316.0 } else { 0.0 };
             egui::Area::new(Id::new("pending")).order(egui::Order::Foreground).anchor(Align2::CENTER_BOTTOM, vec2((side - ql) / 2.0, -22.0)).show(ctx, |ui| {
                 egui::Frame::new()
@@ -1910,6 +1921,15 @@ pub fn logo(ui: &mut Ui, size: f32) {
     }
 }
 
+/// The Icon Editor starts each visit with the sidebar collapsed; leaving drops back to the saved setting.
+fn editor_side(in_editor: bool, cur: Option<bool>) -> Option<bool> {
+    if in_editor {
+        Some(cur.unwrap_or(true))
+    } else {
+        None
+    }
+}
+
 /// Seconds a toast stays up; None = until dismissed (admin prompts need an answer).
 fn toast_ttl(err: bool, admin: bool) -> Option<f64> {
     match (err, admin) {
@@ -1955,6 +1975,7 @@ impl eframe::App for App {
             return;
         }
         self.history.track(self.page);
+        self.editor_side = editor_side(self.page == Page::IconEditor, self.editor_side);
         self.sidebar(ctx);
         self.topbar(ctx);
         if matches!(self.page, Page::FileTypes | Page::Windows | Page::Apps | Page::LiveFolders | Page::Profiles) {
@@ -1997,6 +2018,14 @@ mod tests {
             h.track(Page::Windows);
         }
         assert!(h.stack.len() <= History::MAX);
+    }
+
+    #[test]
+    fn editor_collapses_the_sidebar_per_visit() {
+        assert_eq!(editor_side(true, None), Some(true), "entering collapses");
+        assert_eq!(editor_side(true, Some(false)), Some(false), "a manual expand holds for the visit");
+        assert_eq!(editor_side(false, Some(false)), None, "leaving restores the saved setting");
+        assert_eq!(editor_side(false, None), None);
     }
 
     #[test]

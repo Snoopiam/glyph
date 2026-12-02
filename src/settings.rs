@@ -16,13 +16,11 @@ impl App {
         ui.add_space(18.0);
         let labels: Vec<(String, Option<String>)> = SET_TABS.iter().map(|t| (t.to_string(), None)).collect();
         let codes: Vec<String> = ["preferences", "personalize", "guard", "troubleshoot", "backup", "ai", "about"].iter().map(|t| format!("nav.settings tab={t}")).collect();
-        // seven tabs need ~580pt: on a small window the strip scrolls sideways instead of clipping "About"
-        egui::ScrollArea::horizontal().id_salt("set_tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
-            theme::tabs(ui, &mut self.set_tab, &labels, &codes);
-        });
+        theme::tabs(ui, &mut self.set_tab, &labels, &codes);
         ui.add_space(4.0);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.set_max_width((ui.available_width() - 330.0).max(640.0));
+            // never wider than the page: a 640pt floor pushed every card past the right edge at ~820px
+            ui.set_max_width((ui.available_width() - 330.0).max(640.0).min(ui.available_width()));
             match self.set_tab {
                 0 => self.tab_prefs(ui),
                 1 => self.tab_personalize(ui),

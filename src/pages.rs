@@ -70,32 +70,36 @@ impl App {
             ];
             let mut go = None;
             ui.spacing_mut().item_spacing.x = 14.0;
-            ui.columns(4, |cols| {
-                for (c, (icon, title, big, sub, code)) in cols.iter_mut().zip(stats) {
-                    let r = theme::card_frame().show(c, |ui| {
-                        ui.set_width(ui.available_width());
-                        // columns lay out justified, which stretches a wrapped caption letter by letter
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            ui.horizontal(|ui| {
-                                let (ir, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-                                ui.painter().rect_filled(ir, CornerRadius::same(7), p.accent_soft);
-                                ui.painter().text(ir.center(), Align2::CENTER_CENTER, icon, f(15.0), p.accent);
-                                ui.label(txt(title, 13.5, p.sub));
+            // 2×2 on a small window: four cards in a row are wider than the page there
+            let per_row = if ui.available_width() < 720.0 { 2 } else { 4 };
+            for row in stats.chunks(per_row) {
+                ui.columns(per_row, |cols| {
+                    for (c, (icon, title, big, sub, code)) in cols.iter_mut().zip(row.iter().cloned()) {
+                        let r = theme::card_frame().show(c, |ui| {
+                            ui.set_width(ui.available_width());
+                            // columns lay out justified, which stretches a wrapped caption letter by letter
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                ui.horizontal(|ui| {
+                                    let (ir, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                                    ui.painter().rect_filled(ir, CornerRadius::same(7), p.accent_soft);
+                                    ui.painter().text(ir.center(), Align2::CENTER_CENTER, icon, f(15.0), p.accent);
+                                    ui.label(txt(title, 13.5, p.sub));
+                                });
+                                ui.add_space(4.0);
+                                ui.label(btxt(big, 30.0, p.text));
+                                ui.label(txt(sub, 12.5, p.faint));
                             });
-                            ui.add_space(4.0);
-                            ui.label(btxt(big, 30.0, p.text));
-                            ui.label(txt(sub, 12.5, p.faint));
                         });
-                    });
-                    let resp = c.interact(r.response.rect, Id::new(("stat", title)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.hovered() {
-                        c.painter().rect_stroke(r.response.rect, p.r(), Stroke::new(1.0_f32, p.accent.gamma_multiply(0.6)), StrokeKind::Inside);
+                        let resp = c.interact(r.response.rect, Id::new(("stat", title)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.hovered() {
+                            c.painter().rect_stroke(r.response.rect, p.r(), Stroke::new(1.0_f32, p.accent.gamma_multiply(0.6)), StrokeKind::Inside);
+                        }
+                        if theme::code_hint(resp, code).clicked() {
+                            go = Some(code);
+                        }
                     }
-                    if theme::code_hint(resp, code).clicked() {
-                        go = Some(code);
-                    }
-                }
-            });
+                });
+            }
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.add_space(16.0);
             // two columns, 16px gap: Jump in + Recent icons (68%) | Health + Recent activity (32%)
@@ -152,7 +156,10 @@ impl App {
         // left block (badge + title) and right block (restore point) both sit on the banner's midline
         let inner = r.shrink2(vec2(28.0, 0.0));
         let card_w = 252.0;
-        let left = Rect::from_min_max(inner.min, pos2(inner.max.x - card_w - 24.0, inner.max.y));
+        // the restore point card only when the title's two buttons (~310pt) still fit beside it;
+        // otherwise it would cover "Browse Apps" (Settings → Backup has the same action)
+        let show_card = inner.width() - card_w - 24.0 >= 330.0;
+        let left = if show_card { Rect::from_min_max(inner.min, pos2(inner.max.x - card_w - 24.0, inner.max.y)) } else { inner };
         ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)), |ui| {
             // the badge only when there's room: on a small window the buttons would run under the card
             if left.width() >= 450.0 {
@@ -177,28 +184,30 @@ impl App {
             });
         });
         let card = Rect::from_center_size(pos2(inner.max.x - card_w / 2.0, r.center().y), vec2(card_w, 124.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
-            let fill = Color32::from_rgba_unmultiplied(p.card.r(), p.card.g(), p.card.b(), 225);
-            egui::Frame::new().fill(fill).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.line)).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
-                ui.set_width(card_w - 32.0);
-                ui.set_height(124.0 - 28.0);
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.label(btxt("RESTORE POINT", 11.0, p.faint).extra_letter_spacing(0.8));
-                match self.store.last_backup {
-                    Some(t) => {
-                        ui.label(btxt(format!("{}  Saved {}", ph::SHIELD_CHECK, state::ago(t)), 15.0, p.ok));
-                        ui.label(txt("Every change can be undone.", 12.5, p.sub));
+        if show_card {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+                let fill = Color32::from_rgba_unmultiplied(p.card.r(), p.card.g(), p.card.b(), 225);
+                egui::Frame::new().fill(fill).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.line)).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
+                    ui.set_width(card_w - 32.0);
+                    ui.set_height(124.0 - 28.0);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(btxt("RESTORE POINT", 11.0, p.faint).extra_letter_spacing(0.8));
+                    match self.store.last_backup {
+                        Some(t) => {
+                            ui.label(btxt(format!("{}  Saved {}", ph::SHIELD_CHECK, state::ago(t)), 15.0, p.ok));
+                            ui.label(txt("Every change can be undone.", 12.5, p.sub));
+                        }
+                        None => {
+                            ui.label(btxt(format!("{}  None yet", ph::SHIELD_WARNING), 15.0, p.warn));
+                            ui.label(txt("Save one before your first change.", 12.5, p.sub));
+                        }
                     }
-                    None => {
-                        ui.label(btxt(format!("{}  None yet", ph::SHIELD_WARNING), 15.0, p.warn));
-                        ui.label(txt("Save one before your first change.", 12.5, p.sub));
-                    }
-                }
-                ui.add_space(4.0);
-                let has = self.store.last_backup.is_some();
-                snapshot = theme::button(ui, if has { Kind::Secondary } else { Kind::Warn }, ph::FLOPPY_DISK, if has { "Update" } else { "Create now" }).clicked();
+                    ui.add_space(4.0);
+                    let has = self.store.last_backup.is_some();
+                    snapshot = theme::button(ui, if has { Kind::Secondary } else { Kind::Warn }, ph::FLOPPY_DISK, if has { "Update" } else { "Create now" }).clicked();
+                });
             });
-        });
+        }
         if snapshot {
             self.backup_snapshot();
             self.toast("Restore point saved", false);
@@ -448,13 +457,12 @@ impl App {
         // own row and the tabs take the full width below, instead of a sliver that clips "Taskbar"
         let stacked = view != 1 && ui.available_width() < right_w + 300.0;
         let tab_strip = |ui: &mut Ui, tab: &mut usize| {
-            egui::ScrollArea::horizontal()
-                .id_salt(("cat_tabs", which))
-                .max_width((ui.available_width() - if stacked { 0.0 } else { right_w }).max(80.0))
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                .show(ui, |ui| {
-                    theme::tabs(ui, tab, &labels, &[]);
-                });
+            // the tabs wrap inside this width instead of scrolling out of sight
+            let w = (ui.available_width() - if stacked { 0.0 } else { right_w }).max(80.0);
+            ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::left_to_right(Align::Min), |ui| {
+                ui.set_max_width(w);
+                theme::tabs(ui, tab, &labels, &[]);
+            });
         };
         let mut tab = self.tabs[which];
         ui.horizontal(|ui| {

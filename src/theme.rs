@@ -370,8 +370,9 @@ pub fn tabs(ui: &mut Ui, sel: &mut usize, labels: &[(String, Option<String>)], c
     let p = p();
     let mut changed = false;
     let start = ui.cursor().min;
+    // wraps onto a second line when narrow, so no tab ever hides off-screen
     let rect = ui
-        .horizontal(|ui| {
+        .horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 22.0;
             for (i, (label, badge)) in labels.iter().enumerate() {
                 let on = *sel == i;
