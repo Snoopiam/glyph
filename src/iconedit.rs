@@ -7,7 +7,8 @@ use image::{imageops, RgbaImage};
 
 /// Working resolution of the editor canvas (exports are scaled down from this).
 pub const WORK: u32 = 512;
-pub const ICO_SIZES: [u32; 6] = [256, 128, 64, 48, 32, 16];
+/// Every .ico Glyph writes carries these frames (the sizes Explorer, the taskbar and dialogs ask for).
+pub const ICO_SIZES: [u32; 6] = [256, 64, 48, 32, 24, 16];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Style {
@@ -89,7 +90,7 @@ pub fn from_rgba(w: usize, h: usize, px: Vec<u8>) -> Result<RgbaImage, String> {
 
 pub fn load_picture(path: &str) -> Result<RgbaImage, String> {
     let low = path.to_lowercase();
-    let img = if low.ends_with(".svg") {
+    let img = if low.ends_with(".svg") || low.ends_with(".svgz") {
         render_svg(&std::fs::read(path).map_err(|e| e.to_string())?, WORK)?
     } else if low.ends_with(".ico") {
         ico_best_frame(&std::fs::read(path).map_err(|e| e.to_string())?)?.to_rgba8()
@@ -142,12 +143,20 @@ fn ico_best_frame(data: &[u8]) -> Result<image::DynamicImage, String> {
     image::load_from_memory_with_format(&one, image::ImageFormat::Ico).map_err(|e| e.to_string())
 }
 
-/// Renders SVG data so its longer side is `px` pixels.
+/// Renders SVG (or gzip-compressed .svgz) data so its longer side is `px` pixels.
 pub fn render_svg(data: &[u8], px: u32) -> Result<RgbaImage, String> {
+    // usvg reads the gzip header of .svgz itself
     let tree = resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default()).map_err(|e| e.to_string())?;
     let sz = tree.size();
-    let k = px as f32 / sz.width().max(sz.height()).max(1.0);
-    let (w, h) = (((sz.width() * k).ceil() as u32).max(1), ((sz.height() * k).ceil() as u32).max(1));
+    let long = sz.width().max(sz.height());
+    if px == 0 || !long.is_finite() || long <= 0.0 {
+        return Err("That SVG has no size".into());
+    }
+    let k = px as f32 / long;
+    let (w, h) = ((sz.width() * k).round() as u32, (sz.height() * k).round() as u32);
+    if w == 0 || h == 0 {
+        return Err(format!("That SVG is too thin to draw ({}×{})", sz.width(), sz.height()));
+    }
     let mut pm = resvg::tiny_skia::Pixmap::new(w, h).ok_or("That SVG has no size")?;
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(k, k), &mut pm.as_mut());
     let px = pm.pixels().iter().flat_map(|p| {
@@ -258,13 +267,31 @@ pub fn finish(img: &RgbaImage, p: &Prep) -> RgbaImage {
     }
     let (w, h) = img.dimensions();
     let off = (h as f32 * 0.03).round() as u32;
+    let blur = w as f32 * 0.025;
+    // room the shadow needs under the icon: its offset plus the blur's reach
+    let room = off + (blur * 2.0).ceil() as u32;
+    let bottom = (0..h).rev().find(|&y| (0..w).any(|x| img.get_pixel(x, y).0[3] > 8));
+    let inset;
+    let img = match bottom {
+        // content reaches into that room: shrink it a little around the centre so the shadow isn't cut off
+        Some(b) if b + room >= h && h > 2 * room => {
+            let k = (h - 2 * room) as f32 / h as f32;
+            let (sw, shh) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
+            let small = imageops::resize(img, sw, shh, imageops::FilterType::Lanczos3);
+            let mut c = RgbaImage::new(w, h);
+            imageops::overlay(&mut c, &small, ((w - sw) / 2) as i64, ((h - shh) / 2) as i64);
+            inset = c;
+            &inset
+        }
+        _ => img,
+    };
     let mut sh = RgbaImage::new(w, h);
     for (x, y, px) in img.enumerate_pixels() {
         if y + off < h {
             sh.put_pixel(x, y + off, image::Rgba([0, 0, 0, (px.0[3] as f32 * p.shadow.clamp(0.0, 1.0) * 0.75) as u8]));
         }
     }
-    let mut out = imageops::fast_blur(&sh, w as f32 * 0.025);
+    let mut out = imageops::fast_blur(&sh, blur);
     imageops::overlay(&mut out, img, 0, 0);
     out
 }
@@ -1399,6 +1426,68 @@ fn line(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
 
 #[cfg(test)]
 mod tests {
+    /// Wraps bytes as a gzip file with one uncompressed deflate block (what .svgz is).
+    fn gzip_stored(data: &[u8]) -> Vec<u8> {
+        let crc = data.iter().fold(!0u32, |mut c, &b| {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 == 1 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            }
+            c
+        }) ^ !0u32;
+        let n = data.len() as u16;
+        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 1];
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&(!n).to_le_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out
+    }
+
+    const RED_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="#f00"/></svg>"##;
+
+    #[test]
+    fn svg_without_a_drawable_size_is_an_error() {
+        for bad in [r#"<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0"/>"#, r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="0.1"><rect width="1000" height="0.1"/></svg>"#] {
+            assert!(super::render_svg(bad.as_bytes(), 64).is_err(), "{bad}");
+        }
+        assert!(super::render_svg(RED_SVG.as_bytes(), 0).is_err());
+        let ok = super::render_svg(RED_SVG.as_bytes(), 64).unwrap();
+        assert_eq!((ok.width(), ok.height()), (64, 32), "longer side is px, aspect kept");
+    }
+
+    #[test]
+    fn svgz_files_load_like_svg() {
+        let gz = gzip_stored(RED_SVG.as_bytes());
+        let img = super::render_svg(&gz, 40).unwrap();
+        assert_eq!((img.width(), img.height()), (40, 20));
+        assert_eq!(img.get_pixel(20, 10).0, [255, 0, 0, 255]);
+        let path = std::env::temp_dir().join(format!("glyph-test-{}.SVGZ", std::process::id()));
+        std::fs::write(&path, &gz).unwrap();
+        let loaded = super::load_picture(&path.to_string_lossy());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.unwrap().width(), super::WORK);
+    }
+
+    #[test]
+    fn drop_shadow_is_not_cut_off_at_the_bottom() {
+        let full = RgbaImage::from_pixel(100, 100, image::Rgba([10, 132, 255, 255]));
+        let out = super::finish(&full, &super::Prep { shadow: 1.0, ..Default::default() });
+        // the icon moved in, so the shadow has room under it and the bottom row is shadow, not icon
+        let bottom = out.get_pixel(50, 99).0;
+        assert!(bottom[3] < 255 && bottom[2] < 100, "bottom row: {bottom:?}");
+        assert!(out.get_pixel(50, 50).0 == [10, 132, 255, 255], "the icon itself is unchanged");
+        let below_icon = (50..100).rev().find(|&y| out.get_pixel(50, y).0 == [10, 132, 255, 255]).unwrap();
+        assert!(out.get_pixel(50, below_icon + 2).0[3] > 40, "a visible shadow right under the icon");
+        // an icon with padding already is left exactly where it was
+        let mut padded = RgbaImage::new(100, 100);
+        image::imageops::overlay(&mut padded, &RgbaImage::from_pixel(60, 60, image::Rgba([0, 200, 0, 255])), 20, 20);
+        let out = super::finish(&padded, &super::Prep { shadow: 1.0, ..Default::default() });
+        assert_eq!(out.get_pixel(20, 20).0, [0, 200, 0, 255]);
+        assert_eq!(out.get_pixel(79, 79).0, [0, 200, 0, 255]);
+    }
+
     use super::*;
 
     fn rb(im: &mut RgbaImage) {

@@ -23,6 +23,29 @@ pub struct Pal {
     pub dark: bool,
 }
 
+/// WCAG relative luminance (0 = black, 1 = white).
+pub fn luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// Text on an accent fill: dark on bright accents (yellow, green, teal, orange), white otherwise.
+/// The cut-off sits above pure max-contrast (~0.2) so the default blue, pink and red keep white text.
+pub fn on_color(c: Color32) -> Color32 {
+    if luminance(c) > 0.3 {
+        Color32::from_rgb(0x14, 0x14, 0x16)
+    } else {
+        Color32::WHITE
+    }
+}
+
 impl Pal {
     pub fn new(dark: bool, accent: Color32, radius: u8) -> Self {
         // premultiplied by hand = CSS-style rgba(); egui's from_rgba_unmultiplied blends in linear space and reads much brighter
@@ -40,7 +63,7 @@ impl Pal {
                 faint: Color32::from_rgb(0x71, 0x71, 0x7A),
                 accent,
                 accent_soft: soft(0.22),
-                on_accent: Color32::WHITE,
+                on_accent: on_color(accent),
                 warn: Color32::from_rgb(246, 186, 52),
                 warn_bg: Color32::from_rgb(46, 38, 22),
                 ok: Color32::from_rgb(74, 222, 128),
@@ -61,7 +84,7 @@ impl Pal {
                 faint: Color32::from_rgb(0xA1, 0xA1, 0xA6),
                 accent,
                 accent_soft: soft(0.14),
-                on_accent: Color32::WHITE,
+                on_accent: on_color(accent),
                 warn: Color32::from_rgb(245, 166, 35),
                 warn_bg: Color32::from_rgb(255, 244, 214),
                 ok: Color32::from_rgb(22, 163, 74),
@@ -105,6 +128,8 @@ pub fn code_hint(resp: Response, code: &str) -> Response {
     if resp.secondary_clicked() {
         let shift = resp.ctx.input(|i| i.modifiers.shift);
         resp.ctx.copy_text(if shift { uri.clone() } else { code.to_string() });
+        // the app shows a short "Copied" toast for this (theme has no access to App)
+        resp.ctx.data_mut(|d| d.insert_temp(egui::Id::new(COPIED), if shift { "link" } else { "code" }));
     }
     let p = p();
     resp.on_hover_ui(|ui| {
@@ -119,6 +144,9 @@ pub fn code_hint(resp: Response, code: &str) -> Response {
     })
 }
 
+/// Temp-data key `code_hint` sets after a right-click copy: "code" or "link".
+pub const COPIED: &str = "code_hint_copied";
+
 pub fn apply(ctx: &egui::Context, pal: Pal) {
     PAL.with(|c| c.set(pal));
     let mut v = if pal.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
@@ -127,26 +155,23 @@ pub fn apply(ctx: &egui::Context, pal: Pal) {
     v.window_stroke = Stroke::new(1.0_f32, pal.line);
     v.window_corner_radius = pal.r();
     v.menu_corner_radius = pal.rs();
-    v.extreme_bg_color = pal.side;
     v.faint_bg_color = pal.card_hi;
+    // text fields sit a step away from the panel they're on
+    v.extreme_bg_color = if pal.dark { pal.bg } else { Color32::WHITE };
     v.override_text_color = Some(pal.text);
     v.hyperlink_color = pal.accent;
     v.selection.bg_fill = pal.accent_soft;
     v.selection.stroke = Stroke::new(1.0_f32, pal.accent);
-    for (w, fill) in [(&mut v.widgets.noninteractive, pal.card), (&mut v.widgets.inactive, pal.card_hi), (&mut v.widgets.hovered, pal.line), (&mut v.widgets.active, pal.line), (&mut v.widgets.open, pal.card_hi)] {
+    // controls (slider tracks, combo boxes) sit a step off the card; hovered / pressed a step further
+    let (idle, hover) = if pal.dark { (pal.card_hi, lerp(pal.card_hi, Color32::WHITE, 0.07)) } else { (Color32::from_rgb(0xD4, 0xD4, 0xDA), Color32::from_rgb(0xC4, 0xC4, 0xCC)) };
+    for (w, fill) in [(&mut v.widgets.noninteractive, pal.card), (&mut v.widgets.inactive, idle), (&mut v.widgets.hovered, hover), (&mut v.widgets.active, hover), (&mut v.widgets.open, idle)] {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
         w.corner_radius = pal.rs();
         w.fg_stroke = Stroke::new(1.0_f32, pal.text);
         w.bg_stroke = Stroke::NONE;
     }
-    // text fields sit a step away from the panel they're on; inputs get a hairline
-    v.extreme_bg_color = if pal.dark { pal.bg } else { Color32::WHITE };
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.line);
-    if !pal.dark {
-        v.widgets.inactive.bg_fill = Color32::from_rgb(0xD4, 0xD4, 0xDA); // slider tracks, combo boxes
-        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0xD4, 0xD4, 0xDA);
-    }
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.line); // inputs get a hairline
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.sub);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.line);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
@@ -472,4 +497,19 @@ pub fn select(ui: &mut Ui, id: &str, current: usize, options: &[&str], width: f3
         }
     });
     picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bright_accents_get_dark_text() {
+        let on = |c: [u8; 3]| Pal::new(true, Color32::from_rgb(c[0], c[1], c[2]), 10).on_accent;
+        // blue, purple, pink, red keep white; teal, green, orange, yellow go dark
+        for (c, white) in ACCENTS.iter().zip([true, true, false, false, true, false, false, true]) {
+            assert_eq!(on(*c) == Color32::WHITE, white, "{c:?}");
+        }
+        assert!(luminance(Color32::WHITE) > 0.99 && luminance(Color32::BLACK) < 0.01);
+    }
 }

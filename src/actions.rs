@@ -28,6 +28,9 @@ impl App {
                 self.ext.push_back(r);
             }
         }
+        if self.catalog_loading() {
+            return; // target ids can't be checked yet; the catalog thread repaints when it lands
+        }
         while let Some(front) = self.ext.front() {
             if front.cmd.needs_confirm() && !self.store.settings.ai_autoapprove {
                 break;
@@ -140,8 +143,8 @@ impl App {
         if n == 0 {
             return Err("The Icon Editor is empty (use editor.load)".into());
         }
-        match c.num("artboard").transpose()? {
-            Some(i) if (i as usize) < n => Ok(i as usize),
+        match c.int("artboard").transpose()? {
+            Some(i) if i < n => Ok(i),
             Some(i) => Err(format!("No artboard {i} (there are {n})")),
             None => Ok(self.studio.focus.min(n - 1)),
         }
@@ -188,6 +191,8 @@ impl App {
                     "files" => self.go(Page::FileTypes, 0),
                     "live" => self.go(Page::LiveFolders, 0),
                     "profiles" => self.go(Page::Profiles, 0),
+                    "personalize" => self.run(&Cmd::new("nav.personalize"), _ctx),
+                    "troubleshoot" => self.run(&Cmd::new("nav.troubleshoot"), _ctx),
                     "settings" => self.run(&Cmd::new("nav.settings").with("tab", c.get("tab").unwrap_or("preferences")), _ctx),
                     v => Err(format!("Unknown view `{v}`")),
                 }
@@ -227,6 +232,9 @@ impl App {
                 let q = c.get("query").unwrap_or("").to_lowercase();
                 let only = c.flag("custom");
                 let limit = c.get("limit").and_then(|l| l.parse().ok()).unwrap_or(50usize).min(500);
+                if !matches!(kind.as_str(), "files" | "windows" | "apps" | "all") {
+                    return Err(format!("Unknown kind `{kind}`: use files, windows, apps or all"));
+                }
                 let mut src: Vec<(&crate::catalog::Item, &str, &[&str])> = vec![];
                 if matches!(kind.as_str(), "all" | "files") {
                     src.extend(self.ft.iter().map(|i| (i, "file type", &crate::catalog::FT_CATS[..])));
@@ -236,9 +244,6 @@ impl App {
                 }
                 if matches!(kind.as_str(), "all" | "apps") {
                     src.extend(self.apps.iter().map(|i| (i, "app", &crate::catalog::APP_CATS[..])));
-                }
-                if src.is_empty() {
-                    return Err(format!("Unknown kind `{kind}`: use files, windows, apps or all"));
                 }
                 let rows: Vec<Value> = src
                     .into_iter()
@@ -301,10 +306,7 @@ impl App {
                 let mut loaded = vec![];
                 for id in c.get("id").unwrap_or("").split('|').map(str::trim).filter(|s| !s.is_empty()) {
                     self.describe(id)?;
-                    self.send_to_editor(id);
-                    if self.page != Page::IconEditor {
-                        return Err(self.take_error(&format!("Couldn't read the icon of {id}")));
-                    }
+                    self.send_to_editor(id).map_err(|e| format!("{id}: {e}"))?;
                     loaded.push(id.to_string());
                 }
                 for path in c.get("path").unwrap_or("").split('|').map(str::trim).filter(|s| !s.is_empty()) {
@@ -325,19 +327,23 @@ impl App {
                 Ok(json!({"loaded": loaded, "artboards": self.artboards_json()}))
             }
             "editor.list" => Ok(self.artboards_json()),
+            "editor.close" => {
+                let mut gone = board_picks(c.need("artboards")?, self.studio.boards.len())?;
+                gone.sort_unstable();
+                gone.dedup();
+                for &i in gone.iter().rev() {
+                    self.studio.remove(i);
+                }
+                Ok(json!({"closed": gone, "artboards": self.artboards_json()}))
+            }
             "editor.select" => {
                 let n = self.studio.boards.len();
-                let pick = c.need("artboards")?.to_lowercase();
-                let want: Vec<usize> = match pick.as_str() {
-                    "all" => (0..n).collect(),
-                    "none" => vec![],
-                    list => list.split(',').map(|x| x.trim().parse::<usize>().ok().filter(|&i| i < n).ok_or(format!("No artboard `{x}` (there are {n}, see editor.list)"))).collect::<Result<_, _>>()?,
-                };
+                let want = board_picks(c.need("artboards")?, n)?;
                 for (k, b) in self.studio.boards.iter_mut().enumerate() {
                     b.sel = want.contains(&k);
                 }
-                if let Some(f) = c.num("focus") {
-                    let f = f? as usize;
+                if let Some(f) = c.int("focus") {
+                    let f = f?;
                     if f >= n {
                         return Err(format!("No artboard {f}"));
                     }
@@ -352,16 +358,16 @@ impl App {
                 let mut prep = self.studio.boards[idx[0]].prep.clone();
                 let old = prep.clone();
                 if let Some(v) = c.num("scale") {
-                    prep.scale = v?;
+                    prep.scale = v?.clamp(0.5, 1.0);
                 }
                 if let Some(v) = c.num("radius") {
-                    prep.radius = v?;
+                    prep.radius = v?.clamp(0.0, 1.0);
                 }
                 if let Some(v) = c.num("shadow") {
-                    prep.shadow = v?;
+                    prep.shadow = v?.clamp(0.0, 1.0);
                 }
                 if let Some(v) = c.num("tint") {
-                    prep.tint = v?;
+                    prep.tint = v?.clamp(0.0, 1.0);
                 }
                 if c.get("squircle").is_some() {
                     prep.squircle = c.flag("squircle");
@@ -422,7 +428,8 @@ impl App {
                 let i = self.artboard(c)?;
                 self.studio.ensure_before();
                 let img = self.studio.boards[i].out.as_ref().ok_or("That artboard has no picture yet")?;
-                let s = c.num("size").transpose()?.unwrap_or(256.0) as u32;
+                // registry range keeps it in 16..=1024
+                let s = c.int("size").transpose()?.unwrap_or(256).clamp(16, 1024) as u32;
                 let small = image::imageops::resize(img, s, s, image::imageops::FilterType::Lanczos3);
                 let mut png = std::io::Cursor::new(vec![]);
                 small.write_to(&mut png, image::ImageFormat::Png).map_err(|e| e.to_string())?;
@@ -439,9 +446,9 @@ impl App {
                 }
                 let idx = self.scope(c)?;
                 self.studio.ensure_before();
-                let batch = c.get("scope").is_some_and(|s| s != "focused");
-                let files: Vec<(usize, std::path::PathBuf)> =
-                    if batch { idx.iter().map(|&i| (i, path.join(format!("{}-styled.{fmt}", crate::studio::safe_name(&self.studio.boards[i].name))))).collect() } else { vec![(idx[0], path.clone())] };
+                let names: Vec<&str> = idx.iter().map(|&i| self.studio.boards[i].name.as_str()).collect();
+                let batch = export_batch(&path, c.get("scope").unwrap_or("focused"), idx.len())?;
+                let files: Vec<(usize, std::path::PathBuf)> = if batch { idx.iter().copied().zip(export_names(&names, &fmt)).map(|(i, n)| (i, path.join(n))).collect() } else { vec![(idx[0], path.clone())] };
                 if dry {
                     return preview(json!({"write": files.iter().map(|f| json!({"artboard": f.0, "file": f.1, "overwrites": f.1.exists()})).collect::<Vec<_>>(), "format": fmt}));
                 }
@@ -479,7 +486,7 @@ impl App {
             }
             "folder.live_set" => {
                 let enabled = c.get("enabled").map(|_| c.flag("enabled"));
-                let preset = c.num("preset").transpose()?.map(|p| p as usize);
+                let preset = c.int("preset").transpose()?;
                 let base = c.get("base").map(|b| crate::folderart::FolderBase::from_code(b).ok_or("base must be win11, win10 or macos")).transpose()?;
                 if enabled.is_none() && preset.is_none() && base.is_none() {
                     return Err("Give `enabled` (true/false), `preset` (0 to 9) and/or `base` (win11/win10/macos)".into());
@@ -529,7 +536,7 @@ impl App {
             }
             "profile.save" => {
                 let name = c.need("name")?.to_string();
-                let over = self.store.profiles.iter().position(|p| p.name == name);
+                let over = self.store.profiles.iter().position(|p| p.name.eq_ignore_ascii_case(&name));
                 self.save_profile(name.clone(), over);
                 Ok(json!({"saved": name, "icons": self.store.changes.len()}))
             }
@@ -560,8 +567,48 @@ impl App {
     }
 }
 
+/// Whether an export writes into a folder: several artboards always do (a path that names an
+/// .ico/.png file is refused instead of becoming a folder), one artboard does only when the path has
+/// no file extension and scope isn't `focused`.
+fn export_batch(path: &std::path::Path, scope: &str, count: usize) -> Result<bool, String> {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+    match (count, ext.as_deref()) {
+        (1, Some(_)) => Ok(false),
+        (1, None) => Ok(scope != "focused"),
+        (n, Some("ico" | "png")) => Err(format!("{n} artboards need a folder for `path`, not a .{} file", ext.unwrap_or_default())),
+        _ => Ok(true),
+    }
+}
+
+/// `<name>-styled.<fmt>` per artboard, with `-2`, `-3`… where names (case-insensitively) collide.
+fn export_names(names: &[&str], fmt: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    names
+        .iter()
+        .map(|n| {
+            let base = format!("{}-styled", crate::studio::safe_name(n));
+            let mut name = format!("{base}.{fmt}");
+            let mut k = 2;
+            while !seen.insert(name.to_lowercase()) {
+                name = format!("{base}-{k}.{fmt}");
+                k += 1;
+            }
+            name
+        })
+        .collect()
+}
+
 /// A picture file as itself; any other file or folder (an .exe, a document, a folder from
 /// Explorer's "Edit with Glyph") as the icon Windows shows for it.
+/// `all`, `none` or `0,2` → artboard indexes, each checked against `n`.
+fn board_picks(pick: &str, n: usize) -> Result<Vec<usize>, String> {
+    match pick.trim().to_lowercase().as_str() {
+        "all" => Ok((0..n).collect()),
+        "none" => Ok(vec![]),
+        list => list.split(',').map(|x| x.trim().parse::<usize>().ok().filter(|&i| i < n).ok_or(format!("No artboard `{}` (there are {n}, see editor.list)", x.trim()))).collect(),
+    }
+}
+
 fn load_path(path: &str) -> Result<image::RgbaImage, String> {
     let p = std::path::Path::new(path);
     let (ok, _) = crate::studio::droppable(&[p.to_path_buf()]);
@@ -574,4 +621,49 @@ fn load_path(path: &str) -> Result<image::RgbaImage, String> {
     let r = crate::winsys::load_icon_large(&crate::winsys::Src::Path(path.to_string())).ok_or(format!("{path}: Windows has no icon for it"))?;
     let img = image::RgbaImage::from_raw(r.w as u32, r.h as u32, r.px).ok_or("bad icon bitmap")?;
     Ok(image::imageops::resize(&img, iconedit::WORK, iconedit::WORK, image::imageops::FilterType::Lanczos3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn artboard_picks() {
+        assert_eq!(board_picks("ALL", 3).unwrap(), vec![0, 1, 2]);
+        assert_eq!(board_picks("none", 3).unwrap(), Vec::<usize>::new());
+        assert_eq!(board_picks("2, 0", 3).unwrap(), vec![2, 0]);
+        assert!(board_picks("3", 3).is_err());
+        assert!(board_picks("x", 3).is_err());
+    }
+    use std::path::Path;
+
+    #[test]
+    fn one_artboard_to_a_file_never_makes_a_folder() {
+        assert_eq!(export_batch(Path::new(r"C:\out\out.ico"), "selected", 1), Ok(false));
+        assert_eq!(export_batch(Path::new(r"C:\out\out.ico"), "all", 1), Ok(false));
+        assert_eq!(export_batch(Path::new(r"C:\out\icon"), "focused", 1), Ok(false));
+        assert_eq!(export_batch(Path::new(r"C:\out\pack"), "selected", 1), Ok(true));
+        assert_eq!(export_batch(Path::new(r"C:\out\pack"), "all", 3), Ok(true));
+        assert!(export_batch(Path::new(r"C:\out\out.ICO"), "all", 3).is_err(), "several boards into a .ico file");
+    }
+
+    #[test]
+    fn colliding_export_names_get_suffixes() {
+        assert_eq!(export_names(&["PDF", "pdf", "a:b", "a?b", "Zip"], "ico"), ["PDF-styled.ico", "pdf-styled-2.ico", "a_b-styled.ico", "a_b-styled-2.ico", "Zip-styled.ico"]);
+    }
+
+    #[test]
+    fn index_args_are_validated_before_casting() {
+        for (code, k) in [("editor.apply", "artboard"), ("editor.preview", "artboard"), ("editor.select", "focus"), ("folder.live_set", "preset")] {
+            for bad in ["-1", "1.5", "NaN", "inf", "1e9"] {
+                assert!(Cmd::new(code).with(k, bad).int(k).unwrap().is_err(), "{code} {k}={bad}");
+            }
+            assert_eq!(Cmd::new(code).with(k, "2").int(k), Some(Ok(2)));
+        }
+        for bad in ["8", "2000", "16.5", "-256"] {
+            assert!(Cmd::new("editor.preview").with("size", bad).int("size").unwrap().is_err(), "size={bad}");
+        }
+        assert!(Cmd::new("editor.adjust").with("scale", "0.1").num("scale").unwrap().is_err());
+        assert!(Cmd::new("editor.adjust").with("tint", "150%").num("tint").unwrap().is_err());
+    }
 }

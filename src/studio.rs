@@ -68,7 +68,8 @@ pub struct Board {
     pub history: Vec<(Arc<RgbaImage>, Style)>,
     pub sel: bool,
     pub gen_prep: Option<Prep>,
-    busy: Option<Receiver<Result<RgbaImage, String>>>,
+    /// The worker's result, tagged with the style it was asked for (the dropdown may change meanwhile).
+    busy: Option<Receiver<(Style, Result<RgbaImage, String>)>>,
     last_prep: Option<Prep>,
     stale: bool,
     tex: Vec<TextureHandle>, // before, out, 64, 16
@@ -420,7 +421,7 @@ impl Studio {
             let (prov, req) = (self.provider.clone(), req.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let _ = tx.send(prov.stylize(&src, &req));
+                let _ = tx.send((req.style, prov.stylize(&src, &req)));
             });
             b.busy = Some(rx);
             b.gen_prep = Some(b.prep.clone());
@@ -450,13 +451,12 @@ impl Studio {
             self.auto_generate = false;
             self.generate_selected();
         }
-        let style = self.style;
         let engine = self.provider.name();
         let mut pending = false;
         for b in &mut self.boards {
             if let Some(rx) = &b.busy {
                 match rx.try_recv() {
-                    Ok(res) => {
+                    Ok((style, res)) => {
                         b.busy = None;
                         match res {
                             Ok(img) => b.accept(img, style),
@@ -464,7 +464,10 @@ impl Studio {
                         }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => pending = true,
-                    Err(_) => b.busy = None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        b.busy = None;
+                        self.errors.push(format!("{} · {engine}: the style worker stopped without a result", b.name));
+                    }
                 }
             }
             b.refresh();
@@ -612,7 +615,7 @@ pub fn assets_dir() -> PathBuf {
 }
 
 pub fn list_assets(dir: &Path) -> Vec<PathBuf> {
-    let ok = ["png", "svg", "ico", "jpg", "jpeg", "bmp", "webp", "gif"];
+    let ok = ["png", "svg", "svgz", "ico", "jpg", "jpeg", "bmp", "webp", "gif"];
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| ok.contains(&e.to_string_lossy().to_lowercase().as_str()))).collect();
     v.sort();
     v
@@ -634,11 +637,11 @@ pub fn dedup_drops(files: Vec<PathBuf>) -> Vec<PathBuf> {
 
 /// Pictures that can go straight onto a target card (Apply As-Is converts them to .ico).
 pub fn card_droppable(f: &Path) -> bool {
-    f.extension().is_some_and(|e| ["png", "ico", "svg"].contains(&e.to_string_lossy().to_lowercase().as_str()))
+    f.extension().is_some_and(|e| ["png", "ico", "svg", "svgz"].contains(&e.to_string_lossy().to_lowercase().as_str()))
 }
 
 pub fn droppable(files: &[PathBuf]) -> (Vec<PathBuf>, usize) {
-    const EXTS: [&str; 8] = ["png", "ico", "svg", "jpg", "jpeg", "webp", "bmp", "gif"];
+    const EXTS: [&str; 9] = ["png", "ico", "svg", "svgz", "jpg", "jpeg", "webp", "bmp", "gif"];
     let (ok, bad): (Vec<PathBuf>, Vec<PathBuf>) = files.iter().cloned().partition(|f| f.is_file() && f.extension().is_some_and(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str())));
     (ok, bad.len())
 }
@@ -751,8 +754,8 @@ enum CanvasAct {
 
 impl App {
     /// Load an existing icon (its custom icon if set, else Windows' current one) as an artboard.
-    pub fn send_to_editor(&mut self, id: &str) {
-        let Some(it) = self.find(id).cloned() else { return };
+    pub fn send_to_editor(&mut self, id: &str) -> Result<(), String> {
+        let it = self.find(id).cloned().ok_or(format!("No target `{id}`"))?;
         let src = match self.icon_of(id) {
             Some(loc) => {
                 let (p, i) = winsys::split_loc(&loc);
@@ -764,8 +767,9 @@ impl App {
             Some(Ok(img)) => {
                 self.studio.set_source(img, it.name.clone(), Some(it.id.clone()));
                 self.page = Page::IconEditor;
+                Ok(())
             }
-            _ => self.toast("Couldn't read that icon", true),
+            _ => Err("Couldn't read that icon".into()),
         }
     }
 
@@ -850,7 +854,11 @@ impl App {
 
     fn studio_add(&mut self, a: AssetRef) {
         match a {
-            AssetRef::Item(id) => self.send_to_editor(&id),
+            AssetRef::Item(id) => {
+                if let Err(e) = self.send_to_editor(&id) {
+                    self.toast(e, true);
+                }
+            }
             AssetRef::File(p) => self.studio_load_file(&p),
             AssetRef::Live => self.studio.set_source(crate::folderart::render(&self.store.live.design, iconedit::WORK), "Live Folder".into(), None),
         }
@@ -977,7 +985,7 @@ impl App {
             });
         });
         if import {
-            if let Some(files) = rfd::FileDialog::new().add_filter("Pictures", &["png", "svg", "ico", "jpg", "jpeg", "bmp", "webp", "gif"]).pick_files() {
+            if let Some(files) = rfd::FileDialog::new().add_filter("Pictures", &["png", "svg", "svgz", "ico", "jpg", "jpeg", "bmp", "webp", "gif"]).pick_files() {
                 self.studio_import(&files);
             }
         }
@@ -1201,10 +1209,10 @@ impl App {
             }
             if focused {
                 let label = format!("W: 256px / H: 256px  ·  {:.0}%", b.prep.scale * 100.0);
-                let g = painter.layout_no_wrap(label, theme::bf(11.0), Color32::WHITE);
+                let g = painter.layout_no_wrap(label, theme::bf(11.0), p.on_accent);
                 let chip = Rect::from_center_size(r.center_bottom() + vec2(0.0, 16.0), g.size() + vec2(14.0, 6.0));
                 painter.rect_filled(chip, CornerRadius::same(5), p.accent);
-                painter.galley(chip.min + vec2(7.0, 3.0), g, Color32::WHITE);
+                painter.galley(chip.min + vec2(7.0, 3.0), g, p.on_accent);
             }
             // live 64 / 16 previews at real on-screen size; zoomed far out they'd run into the next
             // artboard's (labels merging into "1664px"), so they hide below ~130px artboards
@@ -1244,10 +1252,10 @@ impl App {
         // drag from the Assets tree
         if resp.dnd_hover_payload::<AssetRef>().is_some() {
             painter.rect_stroke(rect.shrink(1.0), p.r(), Stroke::new(2.0_f32, p.accent), StrokeKind::Inside);
-            let g = painter.layout_no_wrap(format!("{}  Drop to add an artboard", ph::PLUS_CIRCLE), theme::bf(13.0), Color32::WHITE);
+            let g = painter.layout_no_wrap(format!("{}  Drop to add an artboard", ph::PLUS_CIRCLE), theme::bf(13.0), p.on_accent);
             let chip = Rect::from_center_size(rect.center_bottom() - vec2(0.0, 70.0), g.size() + vec2(20.0, 10.0));
             painter.rect_filled(chip, CornerRadius::same(8), p.accent);
-            painter.galley(chip.min + vec2(10.0, 5.0), g, Color32::WHITE);
+            painter.galley(chip.min + vec2(10.0, 5.0), g, p.on_accent);
         }
         if let Some(a) = resp.dnd_release_payload::<AssetRef>() {
             acts.push(CanvasAct::Add((*a).clone()));
@@ -1467,7 +1475,7 @@ impl App {
                         });
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
                         ui.painter().rect_filled(r, p.rs(), if resp.hovered() { theme::lerp(p.accent, Color32::WHITE, 0.12) } else { p.accent });
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}  Open Settings → AI Engines", ph::GEAR_SIX), theme::bf(12.5), Color32::WHITE);
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}  Open Settings → AI Engines", ph::GEAR_SIX), theme::bf(12.5), p.on_accent);
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             open_ai_settings = true;
                         }
@@ -1526,9 +1534,9 @@ impl App {
                 let fill = if ready && resp.hovered() { theme::lerp(p.accent, Color32::WHITE, 0.12) } else { p.accent };
                 ui.painter().rect_filled(r, p.rs(), if ready || busy { fill } else { p.card_hi });
                 if busy {
-                    ui.put(Rect::from_center_size(r.left_center() + vec2(24.0, 0.0), vec2(16.0, 16.0)), egui::Spinner::new().size(16.0).color(Color32::WHITE));
+                    ui.put(Rect::from_center_size(r.left_center() + vec2(24.0, 0.0), vec2(16.0, 16.0)), egui::Spinner::new().size(16.0).color(p.on_accent));
                 }
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}  {label}", ph::SPARKLE), theme::bf(14.0), if ready || busy { Color32::WHITE } else { p.faint });
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}  {label}", ph::SPARKLE), theme::bf(14.0), if ready || busy { p.on_accent } else { p.faint });
                 gen |= theme::code_hint(resp, &format!("editor.stylize style={}", crate::actions::style_code(st.style))).clicked() && ready;
                 if st.cur().is_some_and(|b| b.after.is_some() && b.gen_prep.as_ref() != Some(&b.prep)) {
                     ui.label(txt(format!("{}  Adjusted since the last Generate", ph::INFO), 12.0, p.warn));

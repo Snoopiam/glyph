@@ -316,7 +316,7 @@ impl App {
                 let _ = theme::button(ui, Kind::Secondary, ph::PLUS, "New profile");
                 let mut on = true;
                 toggle(ui, &mut on);
-                pill(ui, "Custom", p.accent, Color32::WHITE);
+                pill(ui, "Custom", p.accent, p.on_accent);
             });
         });
         if dirty {

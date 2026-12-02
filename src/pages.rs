@@ -232,8 +232,17 @@ impl App {
                     let ir = Rect::from_min_size(r.min + vec2(16.0, 21.0), vec2(42.0, 42.0));
                     c_painter.rect_filled(ir, CornerRadius::same(11), p.accent_soft);
                     c_painter.text(ir.center(), Align2::CENTER_CENTER, *icon, f(21.0), p.accent);
-                    c_painter.text(pos2(r.left() + 72.0, r.top() + 32.0), Align2::LEFT_CENTER, elide(title, ((r.width() - 96.0) / 7.6).max(5.0) as usize), theme::bf(15.0), p.text);
-                    c_painter.text(pos2(r.left() + 72.0, r.top() + 54.0), Align2::LEFT_CENTER, elide(sub, ((r.width() - 90.0) / 6.6).max(8.0) as usize), f(12.5), p.sub);
+                    let (t, sb) = (elide(title, ((r.width() - 96.0) / 7.6).max(5.0) as usize), elide(sub, ((r.width() - 90.0) / 6.6).max(8.0) as usize));
+                    let resp = if t != *title || sb != *sub {
+                        resp.on_hover_text(format!(
+                            "{title}
+{sub}"
+                        ))
+                    } else {
+                        resp
+                    };
+                    c_painter.text(pos2(r.left() + 72.0, r.top() + 32.0), Align2::LEFT_CENTER, t, theme::bf(15.0), p.text);
+                    c_painter.text(pos2(r.left() + 72.0, r.top() + 54.0), Align2::LEFT_CENTER, sb, f(12.5), p.sub);
                     c_painter.text(r.right_top() + vec2(-18.0, 18.0), Align2::CENTER_CENTER, ph::ARROW_UP_RIGHT, f(14.0), if hov { p.accent } else { p.faint });
                     if theme::code_hint(resp.on_hover_cursor(egui::CursorIcon::PointingHand), code).clicked() {
                         go = Some(*code);
@@ -384,8 +393,39 @@ impl App {
 
     // ------------------------------------------------------------------ icon browser (center pane)
 
+    /// True while any dialog is up: page keyboard shortcuts stay quiet underneath it.
+    pub fn any_modal_open(&self) -> bool {
+        self.editor.is_some() || self.confirm.is_some() || self.new_profile.is_some() || self.ext_preview.is_some() || self.studio.apply_open
+    }
+
+    /// Indexes into `list(which)` shown under the current category tab and status filter.
+    fn visible_idx(&self, which: usize) -> Vec<usize> {
+        let tab = self.tabs[which];
+        self.list(which)
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| tab == 0 || it.cat == tab - 1)
+            .filter(|(_, it)| match self.status {
+                1 => self.store.changes.contains_key(&it.id),
+                2 => !self.store.changes.contains_key(&it.id) && !self.pending.contains_key(&it.id),
+                3 => self.pending.contains_key(&it.id),
+                _ => true,
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     fn items_page(&mut self, ui: &mut Ui, which: usize) {
         let p = p();
+        if self.catalog_loading() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Spinner::new().size(28.0).color(p.accent));
+                ui.add_space(8.0);
+                ui.label(txt("Finding the icons on this PC…", 14.0, p.sub));
+            });
+            return;
+        }
         let cats: &[&str] = match which {
             0 => &FT_CATS,
             1 => &WIN_CATS,
@@ -429,21 +469,8 @@ impl App {
         }
         self.tabs[which] = tab;
         ui.add_space(10.0);
-        let tab = self.tabs[which];
         let status = self.status;
-        let idx: Vec<usize> = self
-            .list(which)
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| tab == 0 || it.cat == tab - 1)
-            .filter(|(_, it)| match status {
-                1 => self.store.changes.contains_key(&it.id),
-                2 => !self.store.changes.contains_key(&it.id) && !self.pending.contains_key(&it.id),
-                3 => self.pending.contains_key(&it.id),
-                _ => true,
-            })
-            .map(|(i, _)| i)
-            .collect();
+        let mut idx = self.visible_idx(which);
 
         // geometry first: keyboard steps depend on the column count
         let list_w = ui.available_width() - if view == 1 { 216.0 } else { 0.0 };
@@ -458,7 +485,7 @@ impl App {
         // keyboard: arrows move the selection, Enter changes the icon
         let mut acts = Acts::default();
         let mut offset = None;
-        let quiet = ui.ctx().wants_keyboard_input() || self.editor.is_some() || self.confirm.is_some() || self.new_profile.is_some();
+        let quiet = ui.ctx().wants_keyboard_input() || self.any_modal_open();
         if !quiet {
             let (dx, dy, enter) = ui.input(|i| {
                 let k = |key| i.key_pressed(key) as isize;
@@ -466,11 +493,14 @@ impl App {
             });
             if view == 1 && dx != 0 {
                 self.tabs[which] = (self.tabs[which] as isize + dx).clamp(0, cats.len() as isize) as usize;
+                // the category changed: arrows and Enter below act on the new list
+                idx = self.visible_idx(which);
             }
-            let cur = self.sel[which].as_ref().and_then(|s| idx.iter().position(|&i| &self.list(which)[i].id == s));
+            let mut cur = self.sel[which].as_ref().and_then(|s| idx.iter().position(|&i| &self.list(which)[i].id == s));
             let step = if view == 2 { dx + dy * cols as isize } else { dy };
             if step != 0 && !idx.is_empty() {
                 let k = cur.map_or(0, |c| (c as isize + step).clamp(0, idx.len() as isize - 1) as usize);
+                cur = Some(k);
                 self.sel[which] = Some(self.list(which)[idx[k]].id.clone());
                 let row = k / cols;
                 let (first, end) = self.vis_rows;
@@ -532,7 +562,9 @@ impl App {
             self.sel[which] = Some(id);
         }
         if let Some(id) = acts.edit {
-            self.send_to_editor(&id);
+            if let Err(e) = self.send_to_editor(&id) {
+                self.toast(e, true);
+            }
         } else if let Some(id) = acts.open {
             self.sel[which] = Some(id.clone());
             self.open_editor(&id);
@@ -623,7 +655,10 @@ impl App {
                     ui.painter().image(t, Rect::from_center_size(pos2(inner.left() + 12.0 + s / 2.0, inner.center().y), vec2(s, s)), UV, Color32::WHITE);
                 }
                 let name_w = if compact { inner.width() - 150.0 } else { inner.width() * 0.5 - 60.0 };
-                ui.painter().text(pos2(inner.left() + s + 24.0, inner.center().y), Align2::LEFT_CENTER, elide(&it.name, (name_w / 7.4).max(8.0) as usize), if on { theme::bf(13.5) } else { f(13.5) }, p.text);
+                let shown = elide(&it.name, (name_w / 7.4).max(8.0) as usize);
+                // cut names show in full on hover
+                let resp = if shown != it.name { resp.on_hover_text(&it.name) } else { resp };
+                ui.painter().text(pos2(inner.left() + s + 24.0, inner.center().y), Align2::LEFT_CENTER, shown, if on { theme::bf(13.5) } else { f(13.5) }, p.text);
                 if !compact {
                     ui.painter().text(pos2(inner.left() + inner.width() * 0.5, inner.center().y), Align2::LEFT_CENTER, cats.get(it.cat).copied().unwrap_or(""), f(13.0), p.sub);
                     if it.admin {
@@ -957,9 +992,10 @@ impl App {
     fn import_pack(&mut self) {
         let Some(dir) = rfd::FileDialog::new().pick_folder() else { return };
         let norm = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-        let names: Vec<(String, String)> = self.ft.iter().chain(&self.win).chain(&self.apps).map(|i| (norm(&i.name), i.id.clone())).collect();
+        // (normalized id without its prefix, normalized name, id): ids are unique, names may repeat
+        let targets: Vec<(String, String, String)> = self.ft.iter().chain(&self.win).chain(&self.apps).map(|i| (norm(i.id.split_once(':').map_or(&i.id, |x| x.1)), norm(&i.name), i.id.clone())).collect();
         let mut pr = Profile { name: format!("Pack: {}", dir.file_name().unwrap_or_default().to_string_lossy()), created: state::now(), icons: Default::default() };
-        let mut files = 0;
+        let (mut files, mut ambiguous) = (0, 0);
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = e.path();
             let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -968,23 +1004,35 @@ impl App {
             }
             files += 1;
             let stem = norm(&path.file_stem().unwrap_or_default().to_string_lossy());
-            // "downloads.ico" should match "Downloads Folder"
-            let hit = names.iter().find(|(n, _)| *n == stem).or_else(|| names.iter().find(|(n, _)| *n == format!("{stem}folder")));
-            if let Some((_, id)) = hit {
+            // the stable id first ("pdf.ico" is ft:.pdf), then a name that is unique ("downloads.ico" is "Downloads Folder")
+            let by_name = |want: &str| targets.iter().filter(|t| t.1 == want).map(|t| &t.2).collect::<Vec<_>>();
+            let hit = match targets.iter().find(|t| t.0 == stem) {
+                Some(t) => Some(&t.2),
+                None => match (by_name(&stem), by_name(&format!("{stem}folder"))) {
+                    (a, _) if a.len() == 1 => Some(a[0]),
+                    (a, b) if a.is_empty() && b.len() == 1 => Some(b[0]),
+                    (a, b) => {
+                        ambiguous += (a.len() > 1 || b.len() > 1) as usize;
+                        None
+                    }
+                },
+            };
+            if let Some(id) = hit {
                 if let Ok(loc) = self.import_icon(&path.to_string_lossy()) {
                     pr.icons.insert(id.clone(), loc);
                 }
             }
         }
         let n = pr.icons.len();
+        let amb = if ambiguous > 0 { format!(" {ambiguous} matched several targets by name and were skipped: name them by id, like pdf.ico.") } else { String::new() };
         if n == 0 {
-            self.toast(format!("No matches among {files} icons. Name files after what they replace, like pdf.ico."), true);
+            self.toast(format!("No matches among {files} icons. Name files after what they replace, like pdf.ico.{amb}"), true);
             return;
         }
         self.store.profiles.push(pr);
         self.store.log(ph::PACKAGE, format!("Imported an icon pack ({n} icons)"));
         self.store.save();
-        self.toast(format!("Pack imported: {n} of {files} icons matched. Press Apply to use it."), false);
+        self.toast(format!("Pack imported: {n} of {files} icons matched. Press Apply to use it.{amb}"), false);
     }
 }
 

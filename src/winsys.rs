@@ -111,7 +111,12 @@ pub fn load_icon_large(src: &Src) -> Option<Rgba> {
     }
 }
 
+/// One extraction at a time: concurrent SHGetFileInfo / system image list lookups for the same
+/// type from the icon loader and QuickLook threads can come back empty (a grey tile).
+static SHELL_ICONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn load_icon_sized(src: &Src, jumbo: bool) -> Option<Rgba> {
+    let _one = SHELL_ICONS.lock().unwrap_or_else(|e| e.into_inner());
     let size = if jumbo { 256 } else { 48 };
     unsafe {
         let idx = match src {
@@ -370,6 +375,17 @@ pub fn lnk_icon(path: &str) -> Option<String> {
         sl.GetIconLocation(&mut buf, &mut idx).ok()?;
         let s = String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)]);
         (!s.is_empty()).then(|| format!("{s},{idx}"))
+    }
+}
+
+/// The file a shortcut opens (empty for shortcuts to shell items like Control Panel).
+pub fn lnk_target(path: &str) -> Option<String> {
+    unsafe {
+        let (sl, _) = lnk_open(path, STGM_READ).ok()?;
+        let mut buf = [0u16; 1024];
+        sl.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let s = String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)]);
+        (!s.is_empty()).then_some(s)
     }
 }
 

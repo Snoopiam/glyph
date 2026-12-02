@@ -23,6 +23,55 @@ pub enum Page {
     Settings,
 }
 
+impl Page {
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::Overview => "Overview",
+            Page::FileTypes => "File Types",
+            Page::Windows => "Windows",
+            Page::Apps => "Apps",
+            Page::IconEditor => "Icon Editor",
+            Page::LiveFolders => "Live Folders",
+            Page::Profiles => "Profiles",
+            Page::Settings => "Settings",
+        }
+    }
+}
+
+/// Pages visited, for the titlebar's Back chevron. Page changes anywhere (sidebar, actions,
+/// breadcrumbs) are picked up once per frame by `track`, so no setter has to remember it.
+#[derive(Default)]
+pub struct History {
+    stack: Vec<Page>,
+    last: Option<Page>,
+}
+
+impl History {
+    const MAX: usize = 20;
+    pub fn track(&mut self, now: Page) {
+        match self.last {
+            Some(l) if l != now => {
+                self.stack.push(l);
+                if self.stack.len() > Self::MAX {
+                    self.stack.remove(0);
+                }
+            }
+            _ => {}
+        }
+        self.last = Some(now);
+    }
+    /// Where Back goes from `now` (Overview when there's no history), without recording the jump.
+    pub fn peek(&self, now: Page) -> Page {
+        self.stack.iter().rev().copied().find(|&p| p != now).unwrap_or(Page::Overview)
+    }
+    pub fn back(&mut self, now: Page) -> Page {
+        let to = self.peek(now);
+        while self.stack.pop().is_some_and(|p| p != to) {}
+        self.last = Some(to);
+        to
+    }
+}
+
 // Live Folders is a Targets page in the sidebar, not a Settings tab
 pub const SET_TABS: [&str; 7] = ["Preferences", "Personalize", "Icon Guard", "Troubleshoot", "Backup", "AI Engines", "About"];
 /// Settings tab index of AI Engines (the editor's missing-key prompt jumps here).
@@ -112,8 +161,111 @@ pub struct Editor {
     pub choice: Option<String>,
     pub library: usize,
     pub lib_path: String,
+    /// Every icon in `lib_path`; the grid shows LIB_PAGE of them at a time.
     pub lib_count: u32,
+    pub lib_page: u32,
     pub error: Option<String>,
+    /// The file dialog runs on its own thread: the picked file, with a thumbnail for pictures.
+    pub picking: Option<Receiver<Option<Picked>>>,
+    /// Preview of a picked picture file: (its path, texture).
+    pub thumb: Option<(String, TextureHandle)>,
+}
+
+/// A picture file (not an icon container): previewed from its own pixels.
+fn is_picture(path: &str) -> bool {
+    let low = path.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".bmp", ".webp"].iter().any(|e| low.ends_with(e))
+}
+
+/// A file from the picker dialog, with a thumbnail when it is a picture.
+type Picked = (PathBuf, Option<image::RgbaImage>);
+
+/// Icons the legacy picker grid shows per page of a big DLL.
+const LIB_PAGE: u32 = 400;
+
+/// The picker page to show (clamped), how many pages there are, and that page's icon indexes.
+fn lib_window(page: u32, count: u32) -> (u32, u32, std::ops::Range<u32>) {
+    let pages = count.div_ceil(LIB_PAGE).max(1);
+    let page = page.min(pages - 1);
+    (page, pages, page * LIB_PAGE..count.min((page + 1) * LIB_PAGE))
+}
+
+/// Targets found at startup: file types, Windows icons, apps.
+type Catalog = (Vec<Item>, Vec<Item>, Vec<Item>);
+
+fn discover() -> Catalog {
+    (catalog::file_types(), catalog::windows_items(), catalog::apps())
+}
+
+/// Periodic checks that read or write lots of Windows state, run on the jobs thread.
+enum Job {
+    /// Changed icons to verify: (id, change).
+    Guard(Vec<(String, Change)>),
+    Live {
+        design: folderart::Design,
+        ico: PathBuf,
+        places: Vec<String>,
+        skip: Vec<String>,
+    },
+}
+
+/// What a [`Job`] found, applied on the UI thread.
+enum JobDone {
+    /// (id, icon it should show) for every change Windows no longer shows.
+    Guard(Vec<(String, String)>),
+    /// Folders newly painted, with their backups.
+    Live(Result<Vec<(String, winsys::Backup)>, String>),
+}
+
+fn spawn_jobs(ctx: egui::Context) -> (Sender<Job>, Receiver<JobDone>) {
+    let (tx, jobs) = channel::<Job>();
+    let (out, rx) = channel();
+    std::thread::spawn(move || {
+        winsys::com_init();
+        for job in jobs {
+            let done = match job {
+                Job::Guard(changes) => JobDone::Guard(changes.into_iter().filter(|(_, c)| winsys::read(&c.target).as_deref() != Some(c.icon.as_str())).map(|(id, c)| (id, c.icon)).collect()),
+                Job::Live { design, ico, places, skip } => JobDone::Live((|| {
+                    if !ico.exists() {
+                        folderart::save_ico(&design, &ico)?;
+                    }
+                    Ok(paint_places(&format!("{},0", ico.display()), &places, &skip).1)
+                })()),
+            };
+            if out.send(done).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+    (tx, rx)
+}
+
+/// Gives every folder in `places` the `icon` (`skip` is lowercase names or paths). Returns how
+/// many folders show it and the backups of the ones painted just now.
+pub fn paint_places(icon: &str, places: &[String], skip: &[String]) -> (usize, Vec<(String, winsys::Backup)>) {
+    let (mut n, mut new) = (0, vec![]);
+    for place in places {
+        let Ok(rd) = std::fs::read_dir(place) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if !path.is_dir() || name.starts_with('.') || name.starts_with('$') || skip.iter().any(|s| *s == name || path.to_string_lossy().to_lowercase() == *s) {
+                continue;
+            }
+            let key = path.to_string_lossy().to_string();
+            let t = Target::Folder(key.clone());
+            if winsys::read(&t).as_deref() == Some(icon) {
+                n += 1;
+                continue;
+            }
+            if let Ok(b) = winsys::apply(&t, icon) {
+                new.push((key, b));
+                n += 1;
+            }
+        }
+    }
+    (n, new)
 }
 
 pub enum Confirm {
@@ -174,6 +326,15 @@ pub struct App {
     pub bridge_on: bool,
     pub ext: std::collections::VecDeque<crate::bridge::Request>,
     pub ext_preview: Option<String>,
+    /// Startup discovery of targets, until it lands in ft / win / apps.
+    catalog_rx: Option<Receiver<Catalog>>,
+    /// `--page` picks needing the catalog: editor sample artboards, QuickLook selection.
+    start_editor: bool,
+    start_select: bool,
+    jobs: Option<(Sender<Job>, Receiver<JobDone>)>,
+    guard_running: bool,
+    live_running: bool,
+    history: History,
 }
 
 impl App {
@@ -198,9 +359,19 @@ impl App {
                 store.save();
             }
         }
-        let ft = catalog::file_types();
-        let win = catalog::windows_items();
-        let apps = catalog::apps();
+        // discovery reads a lot of the registry: off the UI thread, except for check pictures
+        let ((ft, win, apps), catalog_rx) = if shot.is_some() {
+            (discover(), None)
+        } else {
+            let (tx, rx) = channel();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                winsys::com_init(); // shortcuts and shell folders are read through COM
+                let _ = tx.send(discover());
+                ctx.request_repaint();
+            });
+            (Default::default(), Some(rx))
+        };
         let bridge_rx = if shot.is_none() { crate::bridge::serve(cc.egui_ctx.clone()) } else { None };
         let mut ext = std::collections::VecDeque::new();
         let mut link_err = None;
@@ -210,7 +381,7 @@ impl App {
             Some(Err(e)) => link_err = Some((format!("Couldn't open that glyph:// link: {e}"), true, 0.0)),
             None => {}
         }
-        App {
+        let mut app = App {
             store,
             page: Page::Overview,
             set_tab: 0,
@@ -254,8 +425,64 @@ impl App {
             bridge_rx,
             ext,
             ext_preview: None,
+            catalog_rx,
+            start_editor: false,
+            start_select: false,
+            jobs: None,
+            guard_running: false,
+            live_running: false,
+            history: History::default(),
         }
-        .start_on(std::env::args().skip_while(|a| a != "--page").nth(1))
+        .start_on(std::env::args().skip_while(|a| a != "--page").nth(1));
+        if app.catalog_rx.is_none() {
+            app.catalog_ready();
+        }
+        app
+    }
+
+    /// Startup discovery is still running (pages show a spinner, outside requests wait).
+    pub fn catalog_loading(&self) -> bool {
+        self.catalog_rx.is_some()
+    }
+
+    fn poll_catalog(&mut self) {
+        let Some(rx) = &self.catalog_rx else { return };
+        match rx.try_recv() {
+            Ok((ft, win, apps)) => {
+                (self.ft, self.win, self.apps) = (ft, win, apps);
+                self.catalog_rx = None;
+                self.catalog_ready();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.catalog_rx = None;
+                self.toast("Couldn't list the icons on this PC", true);
+            }
+        }
+    }
+
+    /// The parts of `--page` that need the targets list.
+    fn catalog_ready(&mut self) {
+        if std::mem::take(&mut self.start_editor) {
+            for name in ["Chrome", "Recycle Bin"] {
+                if let Some(id) = self.apps.iter().chain(&self.win).find(|i| i.name.contains(name)).map(|i| i.id.clone()) {
+                    if let Err(e) = self.send_to_editor(&id) {
+                        self.toast(e, true);
+                    }
+                }
+            }
+            let n = self.studio.boards.len();
+            for (k, b) in self.studio.boards.iter_mut().enumerate() {
+                b.sel = k != 1 || n < 3;
+            }
+            self.studio.auto_generate = true;
+        }
+        if std::mem::take(&mut self.start_select) {
+            // check pictures: show QuickLook with something in it
+            for (w, list) in [(0, &self.ft), (1, &self.win), (2, &self.apps)] {
+                self.sel[w] = list.iter().find(|i| i.name.contains("Chrome") || i.name.contains("Recycle")).or(list.first()).map(|i| i.id.clone());
+            }
+        }
     }
 
     /// `--page files|windows|apps|profiles|settings[:tab]` opens a page directly (handy for checks).
@@ -273,16 +500,8 @@ impl App {
                 // a sample so a check picture shows the editor in use
                 // three artboards, two selected and styled together
                 self.studio.set_source(crate::folderart::render(&Default::default(), 256), "Folder Icon - Production".into(), None);
-                for name in ["Chrome", "Recycle Bin"] {
-                    if let Some(id) = self.apps.iter().chain(&self.win).find(|i| i.name.contains(name)).map(|i| i.id.clone()) {
-                        self.send_to_editor(&id);
-                    }
-                }
-                let n = self.studio.boards.len();
-                for (k, b) in self.studio.boards.iter_mut().enumerate() {
-                    b.sel = k != 1 || n < 3;
-                }
-                // --style glass|mesh|skeuo|neu|line picks the style for the check picture
+                self.start_editor = true; // Chrome and Recycle Bin join once the catalog is in
+                                          // --style glass|mesh|skeuo|neu|line picks the style for the check picture
                 if let Some(st) = std::env::args().skip_while(|a| a != "--style").nth(1) {
                     if let Some(st) = crate::iconedit::Style::ALL.into_iter().find(|s| crate::actions::style_code(*s) == st) {
                         self.studio.style = st;
@@ -298,7 +517,6 @@ impl App {
                     };
                     self.store.settings.ai_engine = e;
                 }
-                self.studio.auto_generate = true;
                 Page::IconEditor
             }
             "settings" => Page::Settings,
@@ -308,10 +526,7 @@ impl App {
         if matches!(self.page, Page::FileTypes | Page::Windows | Page::Apps) && pg_has_view {
             self.store.settings.browse = tab; // --page apps:0|1|2 picks list / column / grid
         }
-        // check pictures: show QuickLook with something in it, optionally in light mode
-        for (w, list) in [(0, &self.ft), (1, &self.win), (2, &self.apps)] {
-            self.sel[w] = list.iter().find(|i| i.name.contains("Chrome") || i.name.contains("Recycle")).or(list.first()).map(|i| i.id.clone());
-        }
+        self.start_select = true;
         if std::env::args().any(|a| a == "--light") {
             self.store.settings.theme = 0;
         }
@@ -545,28 +760,10 @@ impl App {
                 return 0;
             }
         }
-        let icon = format!("{},0", ico.display());
-        let mut n = 0;
         let skip: Vec<String> = self.store.live.skip.iter().map(|s| s.to_lowercase()).collect();
-        for place in self.store.live.places.clone() {
-            let Ok(rd) = std::fs::read_dir(&place) else { continue };
-            for e in rd.flatten() {
-                let path = e.path();
-                let name = e.file_name().to_string_lossy().to_lowercase();
-                if !path.is_dir() || name.starts_with('.') || name.starts_with('$') || skip.iter().any(|s| *s == name || path.to_string_lossy().to_lowercase() == *s) {
-                    continue;
-                }
-                let key = path.to_string_lossy().to_string();
-                let t = Target::Folder(key.clone());
-                if winsys::read(&t).as_deref() == Some(icon.as_str()) {
-                    n += 1;
-                    continue;
-                }
-                if let Ok(b) = winsys::apply(&t, &icon) {
-                    self.store.live.painted.entry(key).or_insert(b);
-                    n += 1;
-                }
-            }
+        let (n, new) = paint_places(&format!("{},0", ico.display()), &self.store.live.places, &skip);
+        for (key, b) in new {
+            self.store.live.painted.entry(key).or_insert(b);
         }
         self.store.save();
         n
@@ -748,15 +945,19 @@ impl App {
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     ui.horizontal(|ui| {
                         if !collapsed {
-                            ui.label(txt(ph::QUESTION, 19.0, p.sub));
-                            if ui.add(egui::Label::new(txt("Help", 15.0, p.text)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            // icon and word are one target
+                            let help = ui.horizontal(|ui| {
+                                ui.label(txt(ph::QUESTION, 19.0, p.sub));
+                                ui.label(txt("Help", 15.0, p.text));
+                            });
+                            if ui.interact(help.response.rect, Id::new("help"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 self.page = Page::Settings;
                                 self.set_tab = SET_TABS.len() - 1; // About
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let ic = if collapsed { ph::SIDEBAR } else { ph::SIDEBAR_SIMPLE };
-                            if theme::button(ui, Kind::Ghost, ic, "").on_hover_text("Collapse sidebar").clicked() {
+                            if theme::button(ui, Kind::Ghost, ic, "").on_hover_text(if collapsed { "Expand sidebar" } else { "Collapse sidebar" }).clicked() {
                                 self.store.settings.sidebar_collapsed = !collapsed;
                                 self.store.save();
                             }
@@ -764,7 +965,8 @@ impl App {
                     });
                     ui.add_space(8.0);
                     if !collapsed {
-                        let mut t = if self.store.settings.theme == 0 { 0 } else { 1 };
+                        // System (2) shows the mode it resolved to, so a click flips away from that
+                        let mut t = usize::from(p.dark);
                         ui.scope(|ui| {
                             if theme::segmented(ui, &mut t, &[(ph::SUN, "Light"), (ph::MOON, "Dark")]) {
                                 self.store.settings.theme = t;
@@ -784,21 +986,20 @@ impl App {
             if bg.drag_started() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
-            if bg.double_clicked() {
-                let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
-            }
+            let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            // x-range between the path/view switcher and the right-hand group: the only "empty" titlebar
+            let mut gap = (f32::INFINITY, f32::NEG_INFINITY);
             ui.horizontal_centered(|ui| {
                 // path bar: ‹  Glyph › Apps › Chrome
                 // back chevron only when there's somewhere to go back to
-                if self.page != Page::Overview {
+                if self.history.peek(self.page) != self.page {
                     let (back, back_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                     if back_resp.hovered() {
                         ui.painter().rect_filled(back, p.rs(), p.card_hi);
                     }
                     ui.painter().text(back.center(), Align2::CENTER_CENTER, ph::CARET_LEFT, f(16.0), p.text);
-                    if back_resp.on_hover_text("Back to Overview").clicked() {
-                        self.page = Page::Overview;
+                    if back_resp.on_hover_text(format!("Back to {}", self.history.peek(self.page).label())).clicked() {
+                        self.page = self.history.back(self.page);
                     }
                 }
                 ui.add_space(4.0);
@@ -861,23 +1062,38 @@ impl App {
                         self.store.save();
                     }
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                gap.0 = ui.cursor().min.x;
+                let right = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let mut controls = Rect::NOTHING;
                     for (icon, cmd) in [(ph::X, 2), (ph::SQUARE, 1), (ph::MINUS, 0)] {
                         let (r, resp) = ui.allocate_exact_size(vec2(50.0, 62.0), Sense::click());
                         controls = controls.union(r);
+                        let under = match (resp.hovered(), cmd) {
+                            (true, 2) => Color32::from_rgb(196, 43, 28),
+                            (true, _) => p.card,
+                            _ => p.bg,
+                        };
                         if resp.hovered() {
-                            ui.painter().rect_filled(r, CornerRadius::ZERO, if cmd == 2 { Color32::from_rgb(196, 43, 28) } else { p.card });
+                            ui.painter().rect_filled(r, CornerRadius::ZERO, under);
                         }
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, f(15.0), p.text);
+                        // white × on the red hover in both themes
+                        let ink = if cmd == 2 && resp.hovered() { Color32::WHITE } else { p.text };
+                        if cmd == 1 && maxed {
+                            // Restore: two overlapping squares, the front one masking the back
+                            let front = Rect::from_center_size(r.center() + vec2(-1.5, 1.5), vec2(9.0, 9.0));
+                            let s = Stroke::new(1.2_f32, ink);
+                            ui.painter().rect_stroke(front.translate(vec2(3.0, -3.0)), CornerRadius::same(1), s, StrokeKind::Inside);
+                            ui.painter().rect_filled(front, CornerRadius::same(1), under);
+                            ui.painter().rect_stroke(front, CornerRadius::same(1), s, StrokeKind::Inside);
+                        } else {
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, f(15.0), ink);
+                        }
+                        let resp = if cmd == 1 { resp.on_hover_text(if maxed { "Restore" } else { "Maximize" }) } else { resp };
                         if resp.clicked() {
                             match cmd {
                                 0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
-                                1 => {
-                                    let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
-                                }
+                                1 => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed)),
                                 _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                             }
                         }
@@ -903,7 +1119,12 @@ impl App {
                     ui.add_space(14.0);
                     self.search_box(ui);
                 });
+                gap.1 = right.response.rect.left();
             });
+            let on_gap = ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pt| pt.x > gap.0 && pt.x < gap.1);
+            if bg.double_clicked() && on_gap {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
+            }
         });
     }
 
@@ -1158,7 +1379,7 @@ impl App {
     }
 
     pub fn open_editor(&mut self, id: &str) {
-        self.editor = Some(Editor { id: id.to_string(), choice: None, library: 0, lib_path: String::new(), lib_count: 0, error: None });
+        self.editor = Some(Editor { id: id.to_string(), choice: None, library: 0, lib_path: String::new(), lib_count: 0, lib_page: 0, error: None, picking: None, thumb: None });
     }
 
     fn editor_ui(&mut self, ctx: &egui::Context) {
@@ -1173,7 +1394,30 @@ impl App {
         if ed.lib_path.is_empty() {
             let sys = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\System32\\";
             ed.lib_path = sys + LIBS[ed.library].1;
-            ed.lib_count = winsys::icon_count(&ed.lib_path).min(400);
+            ed.lib_count = winsys::icon_count(&ed.lib_path);
+        }
+        // the file dialog's answer, from its own thread
+        let picked = ed.picking.as_ref().map(|rx| rx.try_recv());
+        match picked {
+            Some(Ok(res)) => {
+                ed.picking = None;
+                if let Some((f, thumb)) = res {
+                    let fs = f.to_string_lossy().to_string();
+                    let low = fs.to_lowercase();
+                    if low.ends_with(".exe") || low.ends_with(".dll") || low.ends_with(".icl") {
+                        ed.lib_count = winsys::icon_count(&fs);
+                        ed.lib_path = fs;
+                        ed.lib_page = 0;
+                        ed.library = 99;
+                    } else {
+                        ed.thumb =
+                            thumb.map(|im| (fs.clone(), ctx.load_texture("ed_thumb", egui::ColorImage::from_rgba_unmultiplied([im.width() as usize, im.height() as usize], im.as_raw()), egui::TextureOptions::LINEAR)));
+                        ed.choice = Some(fs);
+                    }
+                }
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => ed.picking = None,
+            _ => {}
         }
         let mut close = false;
         let mut action: Option<u8> = None; // 1 apply, 2 reset
@@ -1211,18 +1455,19 @@ impl App {
             ui.label(btxt("Pick a new icon", 15.0, p.text));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if theme::button(ui, Kind::Secondary, ph::FOLDER_OPEN, "Choose a file…").clicked() {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("Icons and pictures", &["ico", "png", "jpg", "jpeg", "bmp", "webp", "exe", "dll", "icl"]).pick_file() {
-                        let fs = f.to_string_lossy().to_string();
-                        let low = fs.to_lowercase();
-                        if low.ends_with(".exe") || low.ends_with(".dll") || low.ends_with(".icl") {
-                            ed.lib_path = fs;
-                            ed.lib_count = winsys::icon_count(&ed.lib_path).min(400);
-                            ed.library = 99;
-                        } else {
-                            ed.choice = Some(fs);
-                        }
-                    }
+                let waiting = ed.picking.is_some();
+                let label = if waiting { "Choosing…" } else { "Choose a file…" };
+                if ui.add_enabled_ui(!waiting, |ui| theme::button(ui, Kind::Secondary, ph::FOLDER_OPEN, label)).inner.clicked() {
+                    // a thread of its own, so Glyph keeps drawing while the dialog is open
+                    let (tx, rx) = channel();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let f = rfd::FileDialog::new().add_filter("Icons and pictures", &["ico", "png", "jpg", "jpeg", "bmp", "webp", "exe", "dll", "icl"]).pick_file();
+                        let thumb = f.as_ref().filter(|f| is_picture(&f.to_string_lossy())).and_then(|f| crate::iconedit::load_picture(&f.to_string_lossy()).ok()).map(|im| crate::quicklook::square(&im, 72));
+                        let _ = tx.send(f.map(|f| (f, thumb)));
+                        ctx.request_repaint();
+                    });
+                    ed.picking = Some(rx);
                 }
                 ui.label(txt("ICO, PNG, JPG, or any program / DLL", 12.5, p.sub));
             });
@@ -1235,12 +1480,20 @@ impl App {
                         ed.library = i;
                         let sys = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\System32\\";
                         ed.lib_path = sys + dll;
-                        ed.lib_count = winsys::icon_count(&ed.lib_path).min(400);
+                        ed.lib_count = winsys::icon_count(&ed.lib_path);
+                        ed.lib_page = 0;
                     }
+                }
+                if ed.library == 99 {
+                    // a program or DLL picked with Choose a file
+                    let name = std::path::Path::new(&ed.lib_path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    let _ = ui.selectable_label(true, txt(format!("{}  {name}", ph::FILE), 13.5, p.accent)).on_hover_text(&ed.lib_path);
                 }
             });
             let lib = ed.lib_path.clone();
             let count = ed.lib_count;
+            let (page, pages, shown) = lib_window(ed.lib_page, count);
+            ed.lib_page = page;
             let mut picked = None;
             egui::Frame::new().fill(p.bg).corner_radius(p.rs()).inner_margin(Margin::same(8)).show(ui, |ui| {
                 egui::ScrollArea::vertical().max_height(230.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -1249,7 +1502,7 @@ impl App {
                     }
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                        for i in 0..count as i32 {
+                        for i in shown.clone().map(|i| i as i32) {
                             let loc = format!("{lib},{i}");
                             let (r, resp) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
                             let sel = choice.as_deref() == Some(loc.as_str());
@@ -1271,6 +1524,18 @@ impl App {
                 });
             });
             let ed = self.editor.as_mut().unwrap();
+            if pages > 1 {
+                // big files page through LIB_PAGE icons at a time; only visible ones are loaded
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(ed.lib_page > 0, egui::Button::new(format!("{}  Previous", ph::CARET_LEFT))).clicked() {
+                        ed.lib_page -= 1;
+                    }
+                    ui.label(txt(format!("Icons {}–{} of {count}", shown.start + 1, shown.end), 12.5, p.sub));
+                    if ui.add_enabled(ed.lib_page + 1 < pages, egui::Button::new(format!("Next  {}", ph::CARET_RIGHT))).clicked() {
+                        ed.lib_page += 1;
+                    }
+                });
+            }
             if let Some(pk) = picked {
                 ed.choice = Some(pk);
             }
@@ -1278,20 +1543,30 @@ impl App {
             // preview of the new choice
             let choice = ed.choice.clone();
             let err = ed.error.clone();
+            let thumb = ed.thumb.as_ref().filter(|t| choice.as_ref() == Some(&t.0)).map(|t| t.1.id());
             ui.horizontal(|ui| {
                 ui.label(txt("New icon:", 13.5, p.sub));
                 if let Some(c) = &choice {
                     let (fp, fi) = winsys::split_loc(c);
                     let key = format!("f:{c}");
                     let (r, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-                    let png = [".png", ".jpg", ".jpeg", ".bmp", ".webp"].iter().any(|e| fp.to_lowercase().ends_with(e));
-                    if png {
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, ph::IMAGE, f(24.0), p.accent);
-                    } else if let Some(t) = self.icons.get(&key, &Src::File(fp.clone(), fi)) {
-                        ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    let png = is_picture(&fp);
+                    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    match thumb {
+                        Some(t) if png => {
+                            ui.painter().image(t, r, uv, Color32::WHITE);
+                        }
+                        _ if png => {
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, ph::IMAGE, f(24.0), p.accent);
+                        }
+                        _ => {
+                            if let Some(t) = self.icons.get(&key, &Src::File(fp.clone(), fi)) {
+                                ui.painter().image(t.id(), r, uv, Color32::WHITE);
+                            }
+                        }
                     }
                     let short = std::path::Path::new(&fp).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    ui.label(txt(format!("{short}  #{fi}"), 13.0, p.text));
+                    ui.label(txt(if png { short } else { format!("{short}  #{fi}") }, 13.0, p.text));
                 } else {
                     ui.label(txt("nothing picked yet", 13.0, p.faint));
                 }
@@ -1439,6 +1714,8 @@ impl App {
             *t += dt;
             let life = *t;
             let (msg, err) = (msg.clone(), *err);
+            let admin = err && winsys::needs_admin(&msg);
+            let mut dismiss = false;
             // above the pending-changes bar when it shows: on a narrow window they'd overlap
             let lift = if self.pending.is_empty() { -24.0 } else { -88.0 };
             egui::Area::new(Id::new("toast")).order(egui::Order::Tooltip).anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, lift)).show(ctx, |ui| {
@@ -1448,25 +1725,21 @@ impl App {
                         ui.label(txt(if err { ph::WARNING_CIRCLE } else { ph::CHECK_CIRCLE }, 18.0, if err { p.danger } else { p.ok }));
                         ui.label(txt(&msg, 14.0, p.text));
                     });
-                    if err && winsys::needs_admin(&msg) {
+                    if admin {
                         ui.add_space(8.0);
-                        admin_button(ui);
+                        ui.horizontal(|ui| {
+                            admin_button(ui);
+                            dismiss = theme::button(ui, Kind::Ghost, "", "Not now").clicked();
+                        });
                     }
                 });
             });
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            // admin prompts stay until acted on or replaced
-            if life
-                > if err {
-                    if winsys::needs_admin(&msg) {
-                        20.0
-                    } else {
-                        7.0
-                    }
-                } else {
-                    3.5
-                }
-            {
+            // admin prompts stay until acted on, dismissed or replaced; the rest time out
+            if let Some(ttl) = toast_ttl(err, admin) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                dismiss |= life > ttl;
+            }
+            if dismiss {
                 self.toast = None;
             }
         }
@@ -1508,26 +1781,89 @@ impl App {
         }
     }
 
+    /// Icon Guard (every 60 s) and Live Folders watch (every 8 s) run on the jobs thread; the UI
+    /// only wakes when one is due or has finished, instead of on a fixed timer.
     fn background_jobs(&mut self, ctx: &egui::Context) {
         if self.shot.is_some() {
             return;
         }
+        self.poll_jobs();
         let t = ctx.input(|i| i.time);
-        if self.store.settings.guard && t - self.last_guard > 60.0 && !self.store.changes.is_empty() {
+        let guard_on = self.store.settings.guard && !self.store.changes.is_empty();
+        let live_on = self.store.live.enabled && self.store.live.watch;
+        if guard_on && !self.guard_running && t - self.last_guard > 60.0 {
             self.last_guard = t;
-            self.check_guard();
+            let changes = self.store.changes.iter().map(|(k, c)| (k.clone(), c.clone())).collect();
+            self.guard_running = self.send_job(ctx, Job::Guard(changes));
         }
-        if self.store.live.enabled && self.store.live.watch && t - self.last_watch > 8.0 {
+        if live_on && !self.live_running && t - self.last_watch > 8.0 {
             self.last_watch = t;
-            let before = self.store.live.painted.len();
-            self.live_paint();
-            let added = self.store.live.painted.len().saturating_sub(before); // painting can also drop folders
-            if added > 0 {
-                self.store.log(ph::FOLDERS, format!("Live folders painted {added} new folder(s)"));
-                self.store.save();
+            let l = &self.store.live;
+            let job = Job::Live { design: l.design.clone(), ico: self.live_icon_path(), places: l.places.clone(), skip: l.skip.iter().map(|s| s.to_lowercase()).collect() };
+            self.live_running = self.send_job(ctx, job);
+        }
+        let next = [guard_on.then_some(self.last_guard + 60.0 - t), live_on.then_some(self.last_watch + 8.0 - t)].into_iter().flatten().fold(f64::INFINITY, f64::min);
+        if next.is_finite() {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(next.max(0.25)));
+        }
+    }
+
+    fn send_job(&mut self, ctx: &egui::Context, job: Job) -> bool {
+        self.jobs.get_or_insert_with(|| spawn_jobs(ctx.clone())).0.send(job).is_ok()
+    }
+
+    /// Apply what the jobs thread found. Windows was read off-thread; the few writes (an Icon
+    /// Guard fix) happen here, and only for changes still the same as when the job started.
+    fn poll_jobs(&mut self) {
+        let Some((_, rx)) = &self.jobs else { return };
+        let done: Vec<JobDone> = rx.try_iter().collect();
+        for d in done {
+            match d {
+                JobDone::Guard(drift) => {
+                    self.guard_running = false;
+                    self.guard_issues.clear();
+                    let mut fixed = false;
+                    for (id, icon) in drift {
+                        // changed or reset since the job started: the next pass judges it
+                        let Some(c) = self.store.changes.get(&id).filter(|c| c.icon == icon).cloned() else { continue };
+                        if self.store.settings.guard_autofix && winsys::apply(&c.target, &c.icon).is_ok() {
+                            self.store.log(ph::SHIELD_CHECK, format!("Icon Guard fixed {}", c.name));
+                            fixed = true;
+                        } else {
+                            self.guard_issues.push(id);
+                        }
+                    }
+                    if fixed {
+                        self.store.save();
+                    }
+                }
+                JobDone::Live(Err(e)) => {
+                    self.live_running = false;
+                    self.toast(e, true);
+                }
+                JobDone::Live(Ok(new)) => {
+                    self.live_running = false;
+                    if !self.store.live.enabled {
+                        // turned off while the job ran: put back what it just painted
+                        for (dir, b) in &new {
+                            let _ = winsys::restore(&Target::Folder(dir.clone()), b);
+                        }
+                        continue;
+                    }
+                    let mut added = 0;
+                    for (key, b) in new {
+                        if let std::collections::btree_map::Entry::Vacant(e) = self.store.live.painted.entry(key) {
+                            e.insert(b);
+                            added += 1;
+                        }
+                    }
+                    if added > 0 {
+                        self.store.log(ph::FOLDERS, format!("Live folders painted {added} new folder(s)"));
+                        self.store.save();
+                    }
+                }
             }
         }
-        ctx.request_repaint_after(std::time::Duration::from_secs(5));
     }
 
     fn screenshot(&mut self, ctx: &egui::Context) {
@@ -1574,6 +1910,15 @@ pub fn logo(ui: &mut Ui, size: f32) {
     }
 }
 
+/// Seconds a toast stays up; None = until dismissed (admin prompts need an answer).
+fn toast_ttl(err: bool, admin: bool) -> Option<f64> {
+    match (err, admin) {
+        (_, true) => None,
+        (true, false) => Some(7.0),
+        _ => Some(3.5),
+    }
+}
+
 /// Inline "Restart as Administrator" (UAC). Closes this window only if the elevated copy started.
 pub fn admin_button(ui: &mut Ui) {
     if theme::button(ui, Kind::Primary, ph::SHIELD_CHECK, "Restart as Administrator").clicked() && winsys::restart_as_admin() {
@@ -1593,6 +1938,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_theme(ctx);
         self.icons.pump(ctx);
+        self.poll_catalog();
         self.screenshot(ctx);
         self.background_jobs(ctx);
         self.take_drops(ctx);
@@ -1608,6 +1954,7 @@ impl eframe::App for App {
             }
             return;
         }
+        self.history.track(self.page);
         self.sidebar(ctx);
         self.topbar(ctx);
         if matches!(self.page, Page::FileTypes | Page::Windows | Page::Apps | Page::LiveFolders | Page::Profiles) {
@@ -1620,6 +1967,9 @@ impl eframe::App for App {
         self.studio_apply_modal(ctx);
         self.pump_bridge(ctx);
         self.confirm_ui(ctx);
+        if let Some(what) = ctx.data_mut(|d| d.remove_temp::<&'static str>(Id::new(theme::COPIED))) {
+            self.toast(format!("Copied {what}"), false);
+        }
         self.overlays(ctx);
         // last: the UI above has claimed its clicks (window buttons) before an edge press starts a resize
         self.resize_edges(ctx);
@@ -1629,6 +1979,59 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_walks_the_page_history() {
+        let mut h = History::default();
+        assert_eq!(h.peek(Page::Overview), Page::Overview, "nothing visited: Back goes home");
+        for pg in [Page::Overview, Page::Apps, Page::Apps, Page::Settings, Page::Windows] {
+            h.track(pg);
+        }
+        assert_eq!(h.back(Page::Windows), Page::Settings);
+        h.track(Page::Settings); // the next frame sees the page Back set: not recorded again
+        assert_eq!(h.back(Page::Settings), Page::Apps);
+        assert_eq!(h.back(Page::Apps), Page::Overview);
+        assert_eq!(h.back(Page::Overview), Page::Overview);
+        for _ in 0..50 {
+            h.track(Page::Apps);
+            h.track(Page::Windows);
+        }
+        assert!(h.stack.len() <= History::MAX);
+    }
+
+    #[test]
+    fn admin_toasts_never_time_out() {
+        assert_eq!(toast_ttl(true, true), None);
+        assert_eq!(toast_ttl(true, false), Some(7.0));
+        assert_eq!(toast_ttl(false, false), Some(3.5));
+    }
+
+    #[test]
+    fn big_icon_files_page_through_the_picker() {
+        assert_eq!(lib_window(0, 0), (0, 1, 0..0));
+        assert_eq!(lib_window(0, 369), (0, 1, 0..369), "imageres fits one page");
+        assert_eq!(lib_window(0, 1000), (0, 3, 0..400));
+        assert_eq!(lib_window(2, 1000), (2, 3, 800..1000));
+        assert_eq!(lib_window(9, 1000), (2, 3, 800..1000), "a page past the end clamps to the last");
+        assert_eq!(lib_window(1, 800), (1, 2, 400..800));
+    }
+
+    #[test]
+    fn live_paint_job_paints_new_folders_once_and_honours_skip() {
+        let root = std::env::temp_dir().join(format!("glyph-live-{}", std::process::id()));
+        for d in ["Alpha", "Beta", ".hidden", "Skipme"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let ico = root.join("folder.ico");
+        folderart::save_ico(&Default::default(), &ico).unwrap();
+        let icon = format!("{},0", ico.display());
+        let places = [root.to_string_lossy().to_string()];
+        let (n, new) = paint_places(&icon, &places, &["skipme".into()]);
+        assert_eq!((n, new.len()), (2, 2), "Alpha and Beta, not .hidden or Skipme");
+        let (n, new) = paint_places(&icon, &places, &["skipme".into()]);
+        assert_eq!((n, new.len()), (2, 0), "already painted folders count but aren't painted again");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn icons_without_a_windows_icon_stop_the_repaint_loop() {

@@ -30,7 +30,7 @@ fn main() -> eframe::Result<()> {
     if let Some(out) = arg("--export-icon") {
         // packaging: the app icon (faceted sapphire G) as a multi-size .ico for the installer
         attach_console();
-        let res = folderart::save_ico_sizes(&brand::app_icon(256), &[256, 64, 48, 32, 24, 16], std::path::Path::new(&out));
+        let res = folderart::save_ico_sizes(&brand::app_icon(256), &crate::iconedit::ICO_SIZES, std::path::Path::new(&out));
         if let Err(e) = &res {
             eprintln!("{e}");
         }

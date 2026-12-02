@@ -331,6 +331,68 @@ fn fill(v: &mut Value, vars: &[(&str, Value)]) {
     }
 }
 
+/// Parse a ComfyUI workflow. Only the API format can be queued: the file ComfyUI saves by default
+/// (the UI format, with "nodes" and "links") is refused with how to get the right one.
+fn parse_workflow(text: &str) -> Result<Value, String> {
+    let wf: Value = serde_json::from_str(text).map_err(|e| format!("The ComfyUI workflow isn't valid JSON: {e}"))?;
+    if wf.get("nodes").is_some() && wf.get("links").is_some() {
+        return Err("That ComfyUI workflow is in the UI format. In ComfyUI choose Workflow → Export (API) (\"Export API Format\") and pick that file instead.".into());
+    }
+    if !wf.is_object() || wf.as_object().is_some_and(|o| o.is_empty()) {
+        return Err("The ComfyUI workflow has no nodes".into());
+    }
+    Ok(wf)
+}
+
+/// ComfyUI's reason a job failed, from its history entry's /status/messages
+/// (["execution_error", {node_type, exception_message, …}]).
+fn comfy_error(job: &Value) -> String {
+    let msgs = job.pointer("/status/messages").and_then(Value::as_array);
+    let detail = msgs.into_iter().flatten().find_map(|m| {
+        let (kind, data) = (m.get(0)?.as_str()?, m.get(1)?);
+        if !kind.contains("error") && kind != "execution_interrupted" {
+            return None;
+        }
+        let what = data.get("exception_message").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(if kind == "execution_interrupted" { "the run was interrupted" } else { kind });
+        Some(match data.get("node_type").and_then(Value::as_str) {
+            Some(node) => format!("{node}: {what}"),
+            None => what.to_string(),
+        })
+    });
+    match detail {
+        Some(d) => format!("ComfyUI couldn't run the workflow ({d})"),
+        None => "ComfyUI reported an error running the workflow (see its console)".into(),
+    }
+}
+
+/// The picture to download from a finished job: a saved output (SaveImage) before any temporary
+/// preview (PreviewImage), so a graph with both returns the real result.
+fn comfy_pick_image(job: &Value) -> Option<Value> {
+    let all: Vec<&Value> = job.get("outputs").and_then(Value::as_object)?.values().filter_map(|n| n.get("images").and_then(Value::as_array)).flatten().collect();
+    all.iter().find(|i| i.get("type").and_then(Value::as_str) == Some("output")).or(all.first()).map(|i| (*i).clone())
+}
+
+/// Transient: the network blipped or the server answered 5xx / 429. Worth asking again.
+fn transient(r: &Result<Reply, String>) -> bool {
+    match r {
+        Err(_) => true,
+        Ok(r) => r.status >= 500 || r.status == 429,
+    }
+}
+
+/// Times a poll is retried after a transient failure before giving up.
+const COMFY_RETRIES: u32 = 4;
+
+/// Composite over white for the model's colour input, but keep the alpha channel: ComfyUI's
+/// LoadImage turns it into the MASK output for workflows that use it.
+fn matte(img: &RgbaImage) -> RgbaImage {
+    let mut out = flatten(img);
+    for (o, i) in out.pixels_mut().zip(img.pixels()) {
+        o.0[3] = i.0[3];
+    }
+    out
+}
+
 impl Comfy {
     fn base(&self) -> String {
         let u = if self.url.trim().is_empty() { COMFY_DEFAULT_URL } else { self.url.trim() };
@@ -344,10 +406,10 @@ impl IconStylizerProvider for Comfy {
     }
     fn stylize(&self, src: &RgbaImage, req: &StyleRequest) -> Result<RgbaImage, String> {
         let base = self.base();
-        let mut wf: Value = serde_json::from_str(self.workflow.as_deref().unwrap_or(COMFY_IMG2IMG)).map_err(|e| format!("The ComfyUI workflow isn't valid JSON: {e}"))?;
+        let mut wf = parse_workflow(self.workflow.as_deref().unwrap_or(COMFY_IMG2IMG))?;
         let text = wf.to_string();
-        // 1. upload the artboard
-        let img = png(&flatten(src));
+        // 1. upload the artboard (transparency kept for LoadImage's mask)
+        let img = png(&matte(src));
         let (ct, body) = multipart(&[("image", Part::File("glyph_artboard.png", &img)), ("overwrite", Part::Text("true"))]);
         let up = json_of(self.http.send(&format!("{base}/upload/image"), &[], Some((&ct, body)))?, "ComfyUI")?;
         let name = up.get("name").and_then(Value::as_str).ok_or("ComfyUI didn't accept the upload")?;
@@ -373,14 +435,22 @@ impl IconStylizerProvider for Comfy {
         let q = json_of(self.http.send(&format!("{base}/prompt"), &[], Some(("application/json", json!({"prompt": wf, "client_id": "glyph"}).to_string().into_bytes())))?, "ComfyUI")?;
         let id = q.get("prompt_id").and_then(Value::as_str).ok_or("ComfyUI didn't queue the workflow")?.to_string();
         let start = std::time::Instant::now();
+        let mut fails = 0;
         let out = loop {
-            let h = json_of(self.http.send(&format!("{base}/history/{id}"), &[], None)?, "ComfyUI")?;
+            let res = self.http.send(&format!("{base}/history/{id}"), &[], None);
+            if transient(&res) && fails < COMFY_RETRIES {
+                // a busy or restarting server: wait a little longer each time (0.25, 0.5, 1, 2 s)
+                fails += 1;
+                std::thread::sleep(self.poll.min(Duration::from_millis(250)) * (1 << (fails - 1)));
+                continue;
+            }
+            fails = 0;
+            let h = json_of(res?, "ComfyUI")?;
             if let Some(job) = h.get(&id) {
                 if job.pointer("/status/status_str").and_then(Value::as_str) == Some("error") {
-                    return Err("ComfyUI reported an error running the workflow (see its console)".into());
+                    return Err(comfy_error(job));
                 }
-                let imgs = job.get("outputs").and_then(Value::as_object).and_then(|o| o.values().find_map(|n| n.get("images").and_then(|i| i.get(0)).cloned()));
-                if let Some(i) = imgs {
+                if let Some(i) = comfy_pick_image(job) {
                     break i;
                 }
             }
@@ -425,11 +495,18 @@ mod tests {
         routes: Vec<(&'static str, u16, Vec<u8>)>,
         seen: Mutex<Vec<Seen>>,
         hist_calls: Mutex<u32>,
+        /// Answers for the first history polls (status, or 0 for a network error), before the routes.
+        hist_script: Mutex<Vec<u16>>,
     }
 
     impl Mock {
         fn new(routes: Vec<(&'static str, u16, Vec<u8>)>) -> Arc<Mock> {
-            Arc::new(Mock { routes, seen: Mutex::new(vec![]), hist_calls: Mutex::new(0) })
+            Arc::new(Mock { routes, seen: Mutex::new(vec![]), hist_calls: Mutex::new(0), hist_script: Mutex::new(vec![]) })
+        }
+        fn with_history_failures(routes: Vec<(&'static str, u16, Vec<u8>)>, script: Vec<u16>) -> Arc<Mock> {
+            let m = Mock::new(routes);
+            *m.hist_script.lock().unwrap() = script;
+            m
         }
         fn req(&self, part: &str) -> Seen {
             self.seen.lock().unwrap().iter().find(|r| r.0.contains(part)).cloned().unwrap_or_else(|| panic!("no request to {part}"))
@@ -440,6 +517,14 @@ mod tests {
         fn send(&self, url: &str, headers: &[(&str, String)], body: Option<(&str, Vec<u8>)>) -> Result<Reply, String> {
             self.seen.lock().unwrap().push((url.into(), headers.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(), body.map(|(c, b)| (c.into(), b))));
             if url.contains("/history/") {
+                let mut script = self.hist_script.lock().unwrap();
+                if !script.is_empty() {
+                    *self.hist_calls.lock().unwrap() += 1;
+                    return match script.remove(0) {
+                        0 => Err("Couldn't reach 127.0.0.1: connection reset".into()),
+                        code => Ok(Reply { status: code, body: b"Bad Gateway".to_vec() }),
+                    };
+                }
                 // the first poll finds the job still running
                 let mut n = self.hist_calls.lock().unwrap();
                 *n += 1;
@@ -536,6 +621,73 @@ mod tests {
         assert!(g["4"]["inputs"]["text"].as_str().unwrap().contains("glassmorphism"));
         assert!(m.req("/view?").0.ends_with("filename=glyph_00001_.png&subfolder=&type=output"));
         assert_eq!(*m.hist_calls.lock().unwrap(), 2, "polled until the image was ready");
+    }
+
+    fn comfy_routes(history: &'static [u8]) -> Vec<(&'static str, u16, Vec<u8>)> {
+        vec![
+            ("/upload/image", 200, br#"{"name":"a.png","subfolder":""}"#.to_vec()),
+            ("/object_info/CheckpointLoaderSimple", 200, br#"{"CheckpointLoaderSimple":{"input":{"required":{"ckpt_name":[["m.safetensors"]]}}}}"#.to_vec()),
+            ("/prompt", 200, br#"{"prompt_id":"j"}"#.to_vec()),
+            ("/history/j", 200, history.to_vec()),
+            ("/view?", 200, out_png()),
+        ]
+    }
+    fn comfy(m: &Arc<Mock>, workflow: Option<&str>) -> Comfy {
+        Comfy { url: String::new(), workflow: workflow.map(str::to_string), http: m.clone(), poll: Duration::ZERO, timeout: Duration::from_secs(5) }
+    }
+    const DONE: &[u8] = br#"{"j":{"status":{"status_str":"success"},"outputs":{"8":{"images":[{"filename":"o.png","subfolder":"","type":"output"}]}}}}"#;
+
+    #[test]
+    fn comfy_polling_rides_out_transient_errors() {
+        // a 502, a dropped connection and a 503, then the job is found
+        let m = Mock::with_history_failures(comfy_routes(DONE), vec![502, 0, 503]);
+        assert!(red(&comfy(&m, None).stylize(&src(), &req()).unwrap()));
+        // five failures in a row is not a blip: give up with the reason
+        let m = Mock::with_history_failures(comfy_routes(DONE), vec![500, 500, 500, 500, 500]);
+        let e = comfy(&m, None).stylize(&src(), &req()).unwrap_err();
+        assert!(e.contains("500"), "{e}");
+        assert_eq!(*m.hist_calls.lock().unwrap(), 1 + COMFY_RETRIES, "retried {COMFY_RETRIES} times, then stopped");
+        // a 404 is a real answer, not retried
+        let m = Mock::with_history_failures(comfy_routes(DONE), vec![404]);
+        assert!(comfy(&m, None).stylize(&src(), &req()).is_err());
+        assert_eq!(*m.hist_calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn comfy_refuses_ui_format_workflows_before_uploading() {
+        let m = Mock::new(comfy_routes(DONE));
+        let e = comfy(&m, Some(r#"{"last_node_id":3,"nodes":[{"id":1,"type":"LoadImage"}],"links":[]}"#)).stylize(&src(), &req()).unwrap_err();
+        assert!(e.contains("Export API Format") || e.contains("Export (API)"), "{e}");
+        assert!(m.seen.lock().unwrap().is_empty(), "nothing sent for a workflow that can't run");
+        assert!(parse_workflow("{}").is_err() && parse_workflow("not json").is_err());
+    }
+
+    #[test]
+    fn comfy_explains_workflow_errors_from_status_messages() {
+        let hist = br#"{"j":{"status":{"status_str":"error","messages":[["execution_start",{}],["execution_error",{"node_id":"6","node_type":"KSampler","exception_message":"CUDA out of memory"}]]},"outputs":{}}}"#;
+        let m = Mock::new(comfy_routes(hist));
+        let e = comfy(&m, None).stylize(&src(), &req()).unwrap_err();
+        assert!(e.contains("KSampler") && e.contains("CUDA out of memory"), "{e}");
+        assert!(comfy_error(&json!({"status": {"status_str": "error"}})).contains("console"), "no messages: the generic hint");
+    }
+
+    #[test]
+    fn comfy_prefers_saved_output_over_previews_and_keeps_alpha() {
+        let hist =
+            br#"{"j":{"status":{"status_str":"success"},"outputs":{"3":{"images":[{"filename":"prev.png","subfolder":"","type":"temp"}]},"9":{"images":[{"filename":"final.png","subfolder":"","type":"output"}]}}}}"#;
+        let m = Mock::new(comfy_routes(hist));
+        let mut s = src();
+        s.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        comfy(&m, None).stylize(&s, &req()).unwrap();
+        assert!(m.req("/view?").0.contains("filename=final.png") && m.req("/view?").0.ends_with("type=output"));
+        // the uploaded PNG keeps its transparency, with white under it for the colour channels
+        let body = m.req("/upload/image").2.unwrap().1;
+        let start = body.windows(8).position(|w| w == b"\x89PNG\r\n\x1a\n").unwrap();
+        let up = image::load_from_memory(&body[start..]).unwrap().to_rgba8();
+        assert_eq!(up.get_pixel(0, 0).0, [255, 255, 255, 0]);
+        assert_eq!(up.get_pixel(5, 5).0[3], 255);
+        // only previews: fall back to one
+        assert_eq!(comfy_pick_image(&json!({"outputs": {"1": {"images": [{"filename": "p.png", "type": "temp"}]}}})).unwrap()["filename"], "p.png");
     }
 
     #[test]
