@@ -70,6 +70,11 @@ Root: HKCU; Subkey: "Software\Classes\glyph"; ValueType: string; ValueName: ""; 
 Root: HKCU; Subkey: "Software\Classes\glyph"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\glyph\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\glyph.exe"" --uri ""%1"""
 ; user PATH: written by AddToPath in [Code]
+
+[Run]
+Filename: "{app}\glyph.exe"; Description: "Launch Glyph"; Flags: nowait postinstall skipifsilent
+
+[Code]
 const
   EnvKey = 'Environment';
 
