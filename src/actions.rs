@@ -364,7 +364,21 @@ impl App {
                     prep.squircle = c.flag("squircle");
                 }
                 if c.get("remove_bg").is_some() {
-                    prep.remove_bg = c.flag("remove_bg");
+                    prep.bg_mode = if c.flag("remove_bg") { iconedit::BgRemoveMode::AutoCorners } else { iconedit::BgRemoveMode::Off };
+                }
+                if let Some(m) = c.get("bg_mode") {
+                    prep.bg_mode = match m.to_lowercase().as_str() {
+                        "off" => iconedit::BgRemoveMode::Off,
+                        "corners" => iconedit::BgRemoveMode::AutoCorners,
+                        "global" => iconedit::BgRemoveMode::GlobalKey,
+                        _ => return Err("bg_mode must be off, corners or global".into()),
+                    };
+                }
+                if let Some(v) = c.num("bg_tolerance") {
+                    prep.bg_tolerance = v?;
+                }
+                if let Some(v) = c.num("bg_feather") {
+                    prep.bg_feather = v?;
                 }
                 if let Some(hex) = c.get("accent") {
                     let h = hex.trim_start_matches('#');
@@ -382,7 +396,7 @@ impl App {
                 }
                 self.studio.ensure_before();
                 let pr = &self.studio.boards[idx[0]].prep;
-                Ok(json!({"artboards": idx, "scale": pr.scale, "radius": pr.radius, "squircle": pr.squircle, "remove_bg": pr.remove_bg, "shadow": pr.shadow, "tint": pr.tint, "accent": format!("#{:02x}{:02x}{:02x}", self.studio.accent[0], self.studio.accent[1], self.studio.accent[2])}))
+                Ok(json!({"artboards": idx, "scale": pr.scale, "radius": pr.radius, "squircle": pr.squircle, "remove_bg": pr.bg_mode != iconedit::BgRemoveMode::Off, "bg_mode": format!("{:?}", pr.bg_mode), "bg_tolerance": pr.bg_tolerance, "bg_feather": pr.bg_feather, "shadow": pr.shadow, "tint": pr.tint, "accent": format!("#{:02x}{:02x}{:02x}", self.studio.accent[0], self.studio.accent[1], self.studio.accent[2])}))
             }
             "editor.stylize" => {
                 let name = c.get("style").or(c.get("name")).ok_or("Missing `style` (glass, mesh, skeuo, neu or line)")?;

@@ -47,6 +47,8 @@ pub struct StyleRequest {
     pub accent: [u8; 3],
     pub prompt: String,
     pub seed: u32,
+    /// Glass only: tint the symbol in the accent instead of keeping its own colours.
+    pub mono: bool,
 }
 
 /// Plug-in point for styling backends. The built-in [`LocalShader`] runs offline and instantly;
@@ -69,7 +71,7 @@ impl IconStylizerProvider for LocalShader {
         let (accent, seed) = tweak(req.accent, &req.prompt, req.seed);
         let s = req.strength.clamp(0.0, 1.0);
         Ok(match req.style {
-            Style::Glass => glass(src, accent, s, seed),
+            Style::Glass => glass(src, accent, s, seed, req.mono),
             Style::Mesh => mesh(src, accent, s, seed),
             Style::Skeuo => skeuo(src, accent, s),
             Style::Neu => neu(src, accent, s),
@@ -80,15 +82,64 @@ impl IconStylizerProvider for LocalShader {
 
 // ------------------------------------------------------------------ loading & export
 
-pub fn from_rgba(w: usize, h: usize, px: Vec<u8>) -> RgbaImage {
-    RgbaImage::from_raw(w as u32, h as u32, px).unwrap_or_else(|| RgbaImage::new(1, 1))
+pub fn from_rgba(w: usize, h: usize, px: Vec<u8>) -> Result<RgbaImage, String> {
+    let n = px.len();
+    RgbaImage::from_raw(w as u32, h as u32, px).filter(|i| i.width() > 0 && i.height() > 0).ok_or_else(|| format!("Bad bitmap: {n} bytes for {w}×{h}"))
 }
 
 pub fn load_picture(path: &str) -> Result<RgbaImage, String> {
-    if path.to_lowercase().ends_with(".svg") {
-        return render_svg(&std::fs::read(path).map_err(|e| e.to_string())?, WORK);
+    let low = path.to_lowercase();
+    let img = if low.ends_with(".svg") {
+        render_svg(&std::fs::read(path).map_err(|e| e.to_string())?, WORK)?
+    } else if low.ends_with(".ico") {
+        ico_best_frame(&std::fs::read(path).map_err(|e| e.to_string())?)?.to_rgba8()
+    } else {
+        use image::ImageDecoder;
+        let mut dec = image::ImageReader::open(path).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?.into_decoder().map_err(|e| e.to_string())?;
+        let o = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut im = image::DynamicImage::from_decoder(dec).map_err(|e| e.to_string())?;
+        im.apply_orientation(o); // EXIF rotation from phones and cameras
+        im.to_rgba8()
+    };
+    if img.width() == 0 || img.height() == 0 {
+        return Err("That picture is empty (0×0)".into());
     }
-    Ok(image::open(path).map_err(|e| e.to_string())?.to_rgba8())
+    Ok(img)
+}
+
+/// The largest (then deepest) frame of an .ico. image's own decoder ranks bit depth first, and
+/// PNG frames often store 0 there, so a 32-bit 16px frame would beat the 256px one. Sizes come
+/// from each frame's own header: the directory's one-byte size can't say 484 (it wraps to 228).
+fn ico_best_frame(data: &[u8]) -> Result<image::DynamicImage, String> {
+    let rd = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]);
+    if data.len() < 6 || rd(2) != 1 {
+        return Err("Not an .ico file".into());
+    }
+    let u32at = |o: usize, be: bool| data.get(o..o + 4).map(|b| if be { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) });
+    let frame_of = |o: usize| Some((u32at(o + 12, false)? as usize, u32at(o + 8, false)? as usize));
+    // (width, height) from the frame header: PNG IHDR, or BMP info header (height counts the mask too)
+    let size = |o: usize| -> (u32, u32) {
+        let side = |b: u8| if b == 0 { 256 } else { b as u32 };
+        let dir = (side(data[o]), side(data[o + 1]));
+        let Some((off, _)) = frame_of(o) else { return dir };
+        if data.get(off..off + 8) == Some(b"\x89PNG\r\n\x1a\n") {
+            u32at(off + 16, true).zip(u32at(off + 20, true)).unwrap_or(dir)
+        } else {
+            u32at(off + 4, false).zip(u32at(off + 8, false)).map(|(w, h)| (w, (h as i32).unsigned_abs() / 2)).unwrap_or(dir)
+        }
+    };
+    let best = (0..rd(4) as usize).map(|i| 6 + i * 16).filter(|&o| o + 16 <= data.len()).max_by_key(|&o| (size(o).0 as u64 * size(o).1 as u64, rd(o + 6))).ok_or("That .ico has no images")?;
+    let (off, len) = frame_of(best).ok_or("That .ico is cut short")?;
+    let frame = data.get(off..off.saturating_add(len)).ok_or("That .ico is cut short")?;
+    // re-wrap the one frame as a single-image .ico (image decodes PNG and BMP + mask frames from
+    // there), with the true size in the entry: 0 means "256 or more" to its check
+    let (w, h) = size(best);
+    let mut one = vec![0, 0, 1, 0, 1, 0, if w >= 256 { 0 } else { w as u8 }, if h >= 256 { 0 } else { h as u8 }];
+    let entry = &data[best..best + 16];
+    one.extend_from_slice(&entry[2..12]);
+    one.extend_from_slice(&22u32.to_le_bytes());
+    one.extend_from_slice(frame);
+    image::load_from_memory_with_format(&one, image::ImageFormat::Ico).map_err(|e| e.to_string())
 }
 
 /// Renders SVG data so its longer side is `px` pixels.
@@ -103,7 +154,7 @@ pub fn render_svg(data: &[u8], px: u32) -> Result<RgbaImage, String> {
         let c = p.demultiply();
         [c.red(), c.green(), c.blue(), c.alpha()]
     });
-    Ok(from_rgba(w as usize, h as usize, px.collect()))
+    from_rgba(w as usize, h as usize, px.collect())
 }
 
 pub fn export_ico(img: &RgbaImage, path: &std::path::Path) -> Result<(), String> {
@@ -116,12 +167,25 @@ pub fn export_png(img: &RgbaImage, path: &std::path::Path) -> Result<(), String>
 
 // ------------------------------------------------------------------ pre-processing
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum BgRemoveMode {
+    Off,
+    /// Flood fill from the corners (or strip a solid card): only connected background goes.
+    AutoCorners,
+    /// Key out the corner colour everywhere, including enclosed holes.
+    GlobalKey,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Prep {
     pub scale: f32,
     pub radius: f32,
     pub squircle: bool,
-    pub remove_bg: bool,
+    pub bg_mode: BgRemoveMode,
+    /// 0..1 colour distance that still counts as background.
+    pub bg_tolerance: f32,
+    /// 0..1 extra distance over which alpha ramps back to opaque.
+    pub bg_feather: f32,
     /// 0..1 soft drop shadow, added after styling (see [`finish`]).
     pub shadow: f32,
     /// 0..1 recolour toward `tint_color`, keeping the icon's light and shade.
@@ -131,21 +195,38 @@ pub struct Prep {
 
 impl Default for Prep {
     fn default() -> Self {
-        Prep { scale: 0.9, radius: 0.0, squircle: false, remove_bg: false, shadow: 0.0, tint: 0.0, tint_color: [10, 132, 255] }
+        Prep { scale: 0.9, radius: 0.0, squircle: false, bg_mode: BgRemoveMode::Off, bg_tolerance: 0.08, bg_feather: 0.20, shadow: 0.0, tint: 0.0, tint_color: [10, 132, 255] }
     }
+}
+
+/// CatmullRom resize on premultiplied alpha: resizing straight alpha drags the hidden (often
+/// black) colour of transparent pixels into the edges as a dark halo.
+fn resize_premul(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+    let f = image::Rgba32FImage::from_fn(img.width(), img.height(), |x, y| {
+        let p = img.get_pixel(x, y).0.map(|c| c as f32 / 255.0);
+        image::Rgba([p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]])
+    });
+    let r = imageops::resize(&f, w, h, imageops::FilterType::CatmullRom);
+    RgbaImage::from_fn(w, h, |x, y| {
+        let p = r.get_pixel(x, y).0;
+        let a = p[3].clamp(0.0, 1.0); // CatmullRom overshoots
+        let u = |c: f32| if a > 0.0 { ((c / a).clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 };
+        image::Rgba([u(p[0]), u(p[1]), u(p[2]), (a * 255.0).round() as u8])
+    })
 }
 
 /// Fit the source into the square work canvas, with optional background removal and corner mask.
 pub fn preprocess(src: &RgbaImage, p: &Prep) -> RgbaImage {
-    let mut img = src.clone();
-    if p.remove_bg {
-        remove_background(&mut img);
-    }
     let n = WORK;
+    if src.width() == 0 || src.height() == 0 {
+        return RgbaImage::new(n, n);
+    }
+    let mut img = src.clone();
+    remove_background(&mut img, p.bg_mode, p.bg_tolerance, p.bg_feather);
     let side = (n as f32 * p.scale.clamp(0.5, 1.0)).round();
-    let k = side / img.width().max(img.height()).max(1) as f32;
-    let (w, h) = (((img.width() as f32 * k).round() as u32).max(1), ((img.height() as f32 * k).round() as u32).max(1));
-    let small = imageops::resize(&img, w, h, imageops::FilterType::CatmullRom);
+    let k = side / img.width().max(img.height()) as f32;
+    let (w, h) = (((img.width() as f32 * k).round() as u32).clamp(1, n), ((img.height() as f32 * k).round() as u32).clamp(1, n));
+    let small = resize_premul(&img, w, h);
     let mut out = RgbaImage::new(n, n);
     let (x0, y0) = ((n - w) / 2, (n - h) / 2);
     imageops::overlay(&mut out, &small, x0 as i64, y0 as i64);
@@ -188,51 +269,149 @@ pub fn finish(img: &RgbaImage, p: &Prep) -> RgbaImage {
     out
 }
 
-/// Clear the solid background touching the corners (flood fill with a colour tolerance).
-pub fn remove_background(img: &mut RgbaImage) {
+/// Clear the background matching the corner colour. Alpha follows
+/// `smoothstep(tol, tol + feather, dist)` (dist = RGB L1 distance / 765), so anti-aliased edges
+/// fade out instead of snapping at a hard cutoff.
+pub fn remove_background(img: &mut RgbaImage, mode: BgRemoveMode, tol: f32, feather: f32) {
     let (w, h) = (img.width() as i64, img.height() as i64);
-    let mut seen = vec![false; (w * h) as usize];
+    if mode == BgRemoveMode::Off || w == 0 || h == 0 {
+        return;
+    }
+    let (tol, feather) = (tol.clamp(0.0, 1.0), feather.clamp(0.0, 1.0));
+    let keep = |c: [u8; 4], k: [u8; 4]| {
+        let d = (0..3).map(|i| (c[i] as i32 - k[i] as i32).abs()).sum::<i32>() as f32 / 765.0;
+        if feather <= 0.0 { (d > tol) as u8 as f32 } else { smooth(tol, tol + feather, d) }
+    };
     let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)];
-    if strip_card(img) {
-        return;
-    }
-    for (cx, cy) in corners {
-        let refc = img.get_pixel(cx as u32, cy as u32).0;
-        if refc[3] < 128 {
-            continue;
+    let mut fac = vec![1.0f32; (w * h) as usize];
+    if mode == BgRemoveMode::GlobalKey {
+        let keys: Vec<[u8; 4]> = corners.iter().map(|&(x, y)| img.get_pixel(x as u32, y as u32).0).filter(|c| c[3] >= 128).collect();
+        if keys.is_empty() {
+            return;
         }
-        let mut stack = vec![(cx, cy)];
-        while let Some((x, y)) = stack.pop() {
-            if x < 0 || y < 0 || x >= w || y >= h || seen[(y * w + x) as usize] {
+        let k = [0, 1, 2, 3].map(|i| (keys.iter().map(|c| c[i] as u32).sum::<u32>() / keys.len() as u32) as u8);
+        for (f, p) in fac.iter_mut().zip(img.pixels()) {
+            *f = keep(p.0, k);
+        }
+    } else {
+        if strip_card(img) {
+            return;
+        }
+        let mut seen = vec![false; (w * h) as usize];
+        for (cx, cy) in corners {
+            let refc = img.get_pixel(cx as u32, cy as u32).0;
+            if refc[3] < 128 {
                 continue;
             }
-            let c = img.get_pixel(x as u32, y as u32).0;
-            let d: i32 = (0..3).map(|i| (c[i] as i32 - refc[i] as i32).abs()).sum();
-            if d > 60 || c[3] < 8 {
-                continue;
+            let mut stack = vec![(cx, cy)];
+            while let Some((x, y)) = stack.pop() {
+                if x < 0 || y < 0 || x >= w || y >= h || seen[(y * w + x) as usize] {
+                    continue;
+                }
+                let c = img.get_pixel(x as u32, y as u32).0;
+                let a = keep(c, refc);
+                if a >= 1.0 || c[3] < 8 {
+                    continue;
+                }
+                let i = (y * w + x) as usize;
+                seen[i] = true;
+                fac[i] = fac[i].min(a);
+                stack.extend([(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]);
             }
-            seen[(y * w + x) as usize] = true;
-            stack.extend([(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]);
         }
     }
-    if !seen.iter().any(|&v| v) {
-        return;
+    for (p, f) in img.pixels_mut().zip(&fac) {
+        p.0[3] = (p.0[3] as f32 * f).round() as u8;
     }
-    let keep: Vec<bool> = img.pixels().zip(&seen).map(|(p, v)| !*v && p.0[3] >= 128).collect();
-    feather(img, &keep);
 }
 
 /// If the icon is already cut out (transparent corners) but sits on a solid card (rounded tile,
 /// maybe with a rim or a soft drop shadow), clear the card and keep only the glyph. True if it did.
 pub fn strip_card(img: &mut RgbaImage) -> bool {
     let (w, h) = (img.width(), img.height());
-    if [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)].iter().any(|&(x, y)| img.get_pixel(x, y).0[3] >= 128) {
+    if w == 0 || h == 0 || [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)].iter().any(|&(x, y)| img.get_pixel(x, y).0[3] >= 128) {
         return false;
     }
-    let Some(card) = card_mask(img) else { return false };
+    let backdrop = strip_backdrop(img);
+    let Some(card) = card_mask(img) else {
+        if backdrop {
+            let keep: Vec<bool> = img.pixels().map(|p| p.0[3] >= 128).collect();
+            feather(img, &keep);
+        }
+        return backdrop;
+    };
     unblend_edges(img, &card);
     let keep: Vec<bool> = img.pixels().zip(&card).map(|(p, c)| !*c && p.0[3] >= 128).collect();
     feather(img, &keep);
+    true
+}
+
+/// A full-bleed square backdrop behind the real tile (a black square around a rimmed card): clear
+/// it when it is one solid colour. Flat pixels within a tight tolerance only, flooded from the
+/// outer edge, so it stops at the tile's bevel. True if it cleared one.
+fn strip_backdrop(img: &mut RgbaImage) -> bool {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let px = |img: &RgbaImage, x: i64, y: i64| img.get_pixel(x as u32, y as u32).0;
+    let diff = |a: [u8; 4], b: [u8; 4]| -> i32 { (0..3).map(|i| (a[i] as i32 - b[i] as i32).abs()).sum() };
+    let (mut x0, mut y0, mut x1, mut y1, mut cnt) = (w, h, -1, -1, 0i64);
+    for (x, y, p) in img.enumerate_pixels() {
+        if p.0[3] >= 128 {
+            let (x, y) = (x as i64, y as i64);
+            (x0, y0, x1, y1, cnt) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y), cnt + 1);
+        }
+    }
+    // only a sharp-cornered square fills its box; a rounded card, a folder or a free shape is the icon
+    let aspect = (x1 - x0 + 1) as f32 / (y1 - y0 + 1).max(1) as f32;
+    if x1 < x0 || !(0.9..=1.11).contains(&aspect) || (cnt as f32) < 0.985 * ((x1 - x0 + 1) * (y1 - y0 + 1)) as f32 {
+        return false;
+    }
+    if x1 - x0 < 16 || y1 - y0 < 16 {
+        return false;
+    }
+    // sample 2px in: the outermost row is often a lighter/darker resampling or antialias line
+    let (ix0, iy0, ix1, iy1) = (x0 + 2, y0 + 2, x1 - 2, y1 - 2);
+    let edge = |x: i64, y: i64| x == ix0 || y == iy0 || x == ix1 || y == iy1;
+    let ring: Vec<[u8; 4]> = (ix0..=ix1).flat_map(|x| [(x, iy0), (x, iy1)]).chain((iy0..=iy1).flat_map(|y| [(ix0, y), (ix1, y)])).map(|(x, y)| px(img, x, y)).collect();
+    let fc = *ring.iter().max_by_key(|&&c| ring.iter().filter(|&&o| diff(o, c) <= 24).count()).unwrap();
+    if ring.iter().filter(|&&c| diff(c, fc) <= 24).count() * 10 < ring.len() * 9 {
+        return false; // the outer ring isn't one solid colour
+    }
+    let flat = |x: i64, y: i64| {
+        let c = px(img, x, y);
+        [(2, 0), (-2, 0), (0, 2), (0, -2)].iter().all(|(dx, dy)| {
+            let (nx, ny) = (x + dx, y + dy);
+            nx < x0 || ny < y0 || nx > x1 || ny > y1 || diff(px(img, nx, ny), c) <= 24
+        })
+    };
+    let mut gone = vec![false; (w * h) as usize];
+    let mut stack: Vec<(i64, i64)> = (ix0..=ix1).flat_map(|x| (iy0..=iy1).map(move |y| (x, y))).filter(|&(x, y)| edge(x, y) && diff(px(img, x, y), fc) <= 24).collect();
+    while let Some((x, y)) = stack.pop() {
+        if std::mem::replace(&mut gone[(y * w + x) as usize], true) {
+            continue;
+        }
+        for (nx, ny) in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] {
+            if nx >= ix0 && ny >= iy0 && nx <= ix1 && ny <= iy1 && !gone[(ny * w + nx) as usize] && diff(px(img, nx, ny), fc) <= 24 && flat(nx, ny) {
+                stack.push((nx, ny));
+            }
+        }
+    }
+    // and the outer 2px frame itself, which the flood skipped
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            if (x < ix0 || y < iy0 || x > ix1 || y > iy1) && px(img, x, y)[3] >= 128 {
+                gone[(y * w + x) as usize] = true;
+            }
+        }
+    }
+    let n = gone.iter().filter(|&&g| g).count() as i64;
+    if n * 20 < cnt || n * 10 > cnt * 9 {
+        return false; // a thin border, or nothing but backdrop (that would be the icon)
+    }
+    for (p, &g) in img.pixels_mut().zip(&gone) {
+        if g {
+            p.0[3] = 0;
+        }
+    }
     true
 }
 
@@ -248,29 +427,7 @@ fn feather(img: &mut RgbaImage, keep: &[bool]) {
     let mut keep = keep.to_vec();
     // speck cleanup: kept islands smaller than ~0.03% of the canvas
     let min = (n * n / 3000).max(4);
-    let mut comp = vec![usize::MAX; n * n];
-    for start in 0..n * n {
-        if !keep[start] || comp[start] != usize::MAX {
-            continue;
-        }
-        let (mut stack, mut members) = (vec![start], Vec::new());
-        comp[start] = start;
-        while let Some(i) = stack.pop() {
-            members.push(i);
-            let (x, y) = (i % n, i / n);
-            for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
-                if nx < n && ny < n && keep[ny * n + nx] && comp[ny * n + nx] == usize::MAX {
-                    comp[ny * n + nx] = start;
-                    stack.push(ny * n + nx);
-                }
-            }
-        }
-        if members.len() < min {
-            for i in members {
-                keep[i] = false;
-            }
-        }
-    }
+    drop_islands(&mut keep, n, false, |m| m.len() >= min);
     let m: Vec<f32> = keep.iter().map(|&k| if k { 1.0 } else { 0.0 }).collect();
     let b = blur(&m, n, 1);
     let src = img.clone();
@@ -300,6 +457,35 @@ fn feather(img: &mut RgbaImage, keep: &[bool]) {
             } else {
                 p.0[3] = 0;
             }
+        }
+    }
+}
+
+/// Clear every island of `m` (4-connected, or 8-connected with `diag`) for which `keep` says no.
+fn drop_islands(m: &mut [bool], n: usize, diag: bool, keep: impl Fn(&[usize]) -> bool) {
+    let mut seen = vec![false; m.len()];
+    for start in 0..m.len() {
+        if !m[start] || seen[start] {
+            continue;
+        }
+        let (mut stack, mut members) = (vec![start], Vec::new());
+        seen[start] = true;
+        while let Some(i) = stack.pop() {
+            members.push(i);
+            let (x, y) = ((i % n) as i64, (i / n) as i64);
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)].into_iter().take(if diag { 8 } else { 4 }) {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx >= 0 && ny >= 0 && (nx as usize) < n && (ny as usize) < n {
+                    let j = ny as usize * n + nx as usize;
+                    if m[j] && !seen[j] {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        if !keep(&members) {
+            members.into_iter().for_each(|i| m[i] = false);
         }
     }
 }
@@ -379,6 +565,7 @@ fn card_mask(img: &RgbaImage) -> Option<Vec<bool>> {
     // walk inward from each edge: past any soft drop shadow (alpha < 250) and the antialiased
     // outline, and past one colour change (a rim)
     let mut samples: Vec<((i64, i64), [u8; 4], i64)> = Vec::new();
+    let mut firsts: Vec<[u8; 4]> = Vec::new();
     for t in [0.3, 0.5, 0.7] {
         let (ty, tx) = ((h as f32 * t) as i64, (w as f32 * t) as i64);
         for (x0, y0, dx, dy) in [(0, ty, 1, 0), (w - 1, ty, -1, 0), (tx, 0, 0, 1), (tx, h - 1, 0, -1)] {
@@ -386,6 +573,9 @@ fn card_mask(img: &RgbaImage) -> Option<Vec<bool>> {
             let Some(e) = (0..n / 2).find(|&k| px(at(k).0, at(k).1)[3] >= 250) else { continue };
             let k0 = e + 1;
             let first = px(at(k0).0, at(k0).1);
+            // the outer layer's body, a little in from its antialiased/bevelled outer edge
+            let kb = (k0 + (n as f32 * 0.025) as i64).min(n / 2);
+            firsts.push(px(at(kb).0, at(kb).1));
             let mut k = k0;
             while k < e + reach && diff(px(at(k).0, at(k).1), first) <= 48 {
                 k += 1;
@@ -396,6 +586,11 @@ fn card_mask(img: &RgbaImage) -> Option<Vec<bool>> {
         }
     }
     if samples.len() < 8 {
+        return None;
+    }
+    // a card's outer layer is one colour all the way round; a metal frame (dark sides, bright top
+    // and bottom) or another multi-tone rim is part of the icon, not a background to strip
+    if firsts.iter().map(|&c| firsts.iter().filter(|&&o| diff(o, c) <= 60).count()).max().unwrap_or(0) * 4 < firsts.len() * 3 {
         return None;
     }
     // the card colour: the biggest cluster of samples (a median would drift toward the glyph)
@@ -417,8 +612,21 @@ fn card_mask(img: &RgbaImage) -> Option<Vec<bool>> {
     let rim = depths[depths.len() / 2].clamp(2, (n as f32 * 0.08) as i64);
     // the card colour everywhere, not just connected to the edge: grid lines or the glyph can split
     // the card into cells, and letter counters (the hole in an "A") show the card too
+    // a card is flat fill: where the colour swings within 2px it's shading (a metal bevel, a
+    // multi-tone rim), which belongs to the icon even when its dark side matches the card colour
+    let flat: Vec<bool> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let c = px(x, y);
+            [(2, 0), (-2, 0), (0, 2), (0, -2), (2, 2), (-2, -2), (2, -2), (-2, 2)].iter().all(|(dx, dy)| {
+                let (nx, ny) = (x + dx, y + dy);
+                nx < 0 || ny < 0 || nx >= w || ny >= h || px(nx, ny)[3] < 128 || diff(px(nx, ny), c) <= 24
+            })
+        })
+        .collect();
     let card_px = |c: [u8; 4]| c[3] >= 128 && diff(c, med) <= 60;
-    let mut card: Vec<bool> = img.pixels().map(|p| card_px(p.0)).collect();
+    // seeds sit close to the fill colour: a dark metal side within 60 of a dark card is still metal
+    let mut card: Vec<bool> = img.pixels().zip(&flat).map(|(p, &f)| f && p.0[3] >= 128 && diff(p.0, med) <= 36).collect();
     // then follow a gradient card (lighter at the top) in small steps, never across a hard edge
     let mut stack: Vec<(i64, i64)> = (0..w * h).filter(|&i| card[i as usize]).map(|i| (i % w, i / w)).collect();
     while let Some((x, y)) = stack.pop() {
@@ -428,11 +636,24 @@ fn card_mask(img: &RgbaImage) -> Option<Vec<bool>> {
                 continue;
             }
             let d = px(nx, ny);
-            if d[3] >= 128 && diff(d, c) <= 9 && diff(d, med) <= 120 {
+            if flat[(ny * w + nx) as usize] && d[3] >= 128 && diff(d, c) <= 9 && diff(d, med) <= 120 {
                 card[(ny * w + nx) as usize] = true;
                 stack.push((nx, ny));
             }
         }
+    }
+    // the card's own antialiased edge against the glyph isn't flat: take card-coloured pixels up to
+    // 2px from the flat fill (a bevel deeper than that stays)
+    for _ in 0..2 {
+        let grown: Vec<usize> = (0..w * h)
+            .filter(|&i| !card[i as usize] && card_px(px(i % w, i / w)))
+            .filter(|&i| [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dy)| {
+                let (nx, ny) = (i % w + dx, i / w + dy);
+                nx >= 0 && ny >= 0 && nx < w && ny < h && card[(ny * w + nx) as usize]
+            }))
+            .map(|i| i as usize)
+            .collect();
+        grown.into_iter().for_each(|i| card[i] = true);
     }
     let opaque = img.pixels().filter(|p| p.0[3] >= 128).count();
     let area = card.iter().filter(|&&c| c).count();
@@ -474,8 +695,9 @@ fn card_mask(img: &RgbaImage) -> Option<Vec<bool>> {
         }
     }
     // thin decorations printed on the card (grid lines, hairlines) go too: a morphological opening
-    // of what's left keeps glyph strokes wider than 2r+1 px and drops anything thinner
-    let r = (n / 128).max(1);
+    // of what's left keeps glyph strokes wider than 2r+1 px and drops anything thinner (r stays at
+    // ~1px at 256 so a narrow metal bevel isn't mistaken for a hairline)
+    let r = (n / 256).max(1);
     let keep: Vec<bool> = (0..(w * h) as usize).map(|i| !card[i] && img.as_raw()[i * 4 + 3] >= 128).collect();
     let all_in = |m: &[bool], x: i64, y: i64, want: bool| {
         (-r..=r).all(|dy| (-r..=r).all(|dx| {
@@ -545,31 +767,6 @@ fn morph(m: &[bool], n: usize, r: i64, grow: bool) -> Vec<bool> {
             if grow { any } else { all }
         })
         .collect()
-}
-
-/// Edge pixels with at least `min` neighbours inside a (2r+1)² window; isolated dots are dropped.
-fn despeckle(m: &[bool], n: usize, r: i64, min: usize) -> Vec<(usize, usize)> {
-    let mut out = vec![];
-    for y in 0..n as i64 {
-        for x in 0..n as i64 {
-            if !m[y as usize * n + x as usize] {
-                continue;
-            }
-            let mut c = 0;
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    let (xx, yy) = (x + dx, y + dy);
-                    if xx >= 0 && yy >= 0 && xx < n as i64 && yy < n as i64 && m[yy as usize * n + xx as usize] {
-                        c += 1;
-                    }
-                }
-            }
-            if c > min {
-                out.push((x as usize, y as usize));
-            }
-        }
-    }
-    out
 }
 
 fn scale3(a: C3, k: f32) -> C3 {
@@ -693,6 +890,18 @@ fn alpha(img: &RgbaImage) -> Vec<f32> {
     img.pixels().map(|p| p.0[3] as f32 / 255.0).collect()
 }
 
+/// Alpha-weighted mean colour and luminance of the visible pixels (black, 0 when empty).
+fn mean_color(img: &RgbaImage) -> (C3, f32) {
+    let (mut acc, mut w) = ([0.0f32; 3], 0.0f32);
+    for p in img.pixels() {
+        let a = p.0[3] as f32 / 255.0;
+        (0..3).for_each(|k| acc[k] += p.0[k] as f32 / 255.0 * a);
+        w += a;
+    }
+    let c = acc.map(|v| v / w.max(1e-6));
+    (c, 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2])
+}
+
 /// Three-pass box blur of a single channel (close to a gaussian).
 fn blur(v: &[f32], n: usize, r: usize) -> Vec<f32> {
     if r == 0 {
@@ -748,7 +957,7 @@ fn place_fit(src: &RgbaImage, frac: f32) -> RgbaImage {
     let k = n as f32 * frac / bw.max(bh) as f32;
     let (tw, th) = (((bw as f32 * k) as u32).max(1), ((bh as f32 * k) as u32).max(1));
     let crop = imageops::crop_imm(src, x0, y0, bw, bh).to_image();
-    let small = imageops::resize(&crop, tw, th, imageops::FilterType::CatmullRom);
+    let small = resize_premul(&crop, tw, th);
     let mut out = RgbaImage::new(n, n);
     imageops::overlay(&mut out, &small, ((n as i64 - tw as i64) / 2).max(0), ((n as i64 - th as i64) / 2).max(0));
     out
@@ -803,14 +1012,17 @@ fn subject(src: &RgbaImage) -> RgbaImage {
     s
 }
 
-fn glass(src: &RgbaImage, acc: C3, s: f32, seed: u32) -> RgbaImage {
+fn glass(src: &RgbaImage, acc: C3, s: f32, seed: u32, mono: bool) -> RgbaImage {
     let n = src.width() as usize;
     let nf = n as f32;
-    let src = subject(src);
+    let icon = place_fit(&subject(src), 0.58);
+    let a = alpha(&icon);
+    // light glyphs (a white "Ps", a cloud) get a darker plate and a dimmer light pool behind them
+    let dk = smooth(0.45, 0.8, mean_color(&icon).1);
     let mut cv = Canvas::new(n);
     // deep obsidian-sapphire glass (#0B192C for the default accent) with a luminous sapphire rim
     let (h0, _, _) = to_hsl(acc);
-    let base = from_hsl(h0, 0.6, 0.11);
+    let base = from_hsl(h0, 0.6, 0.11 * (1.0 - 0.45 * dk));
     let rim1 = hue(acc, -14.0, 0.92, 0.6); // #38BDF8-ish, top-left
     let rim2 = acc; // #0A84FF, bottom-right
     let core = hue(acc, -6.0 + hash(seed) * 6.0, 0.95, 0.5);
@@ -837,7 +1049,7 @@ fn glass(src: &RgbaImage, acc: C3, s: f32, seed: u32) -> RgbaImage {
         // translucent body: a touch lighter top-left, sapphire light pooling behind the symbol
         let mut c = mix(base, mix(base, rim1, 0.35), (1.0 - (u + v) / 2.0) * 0.6);
         let pool = (1.0 - ((u - 0.5).hypot(v - 0.52) / 0.42)).clamp(0.0, 1.0);
-        c = mix(c, core, pool * pool * 0.45);
+        c = mix(c, core, pool * pool * 0.45 * (1.0 - 0.75 * dk));
         cv.over(i, c, tile[i] * 0.94);
         // curved diagonal gloss sweep across the top-left, crisp lower edge
         let curve = u + v - 0.78 - 0.55 * (u - v).powi(2);
@@ -848,12 +1060,12 @@ fn glass(src: &RgbaImage, acc: C3, s: f32, seed: u32) -> RgbaImage {
         let line = (1.0 - (d + 1.2).abs() / 1.2).clamp(0.0, 1.0);
         cv.over(i, mix(mix(rim1, [1.0; 3], 0.35), rim2, (u + v) / 2.0), line * (0.75 + 0.25 * s));
     }
-    let icon = place_fit(&src, 0.58);
-    let a = alpha(&icon);
-    // glow under the symbol, then the symbol as glowing translucent sapphire glass
+    // glow under the symbol (dark backing for light glyphs), then the symbol as glass
     let glow = blur(&a, n, (nf * 0.04) as usize + 1);
+    let backing = blur(&a, n, (nf * 0.025) as usize + 1);
     for i in 0..n * n {
-        cv.over(i, rim1, glow[i] * tile[i] * 0.55 * s);
+        cv.over(i, rim1, glow[i] * tile[i] * 0.55 * s * (1.0 - 0.6 * dk));
+        cv.over(i, [0.0; 3], backing[i] * tile[i] * 0.55 * dk);
     }
     let back = cv.blurred((nf * 0.02) as usize + 1);
     for (i, px) in icon.pixels().enumerate() {
@@ -865,11 +1077,15 @@ fn glass(src: &RgbaImage, acc: C3, s: f32, seed: u32) -> RgbaImage {
             cv.px[i][c] = cv.px[i][c] * (1.0 - k) + back[i][c] * k;
         }
         let (u, v) = uv(i);
-        let o = px.0;
-        let l = (0.3 * o[0] as f32 + 0.59 * o[1] as f32 + 0.11 * o[2] as f32) / 255.0;
-        // keep the symbol's internal shading (folds, letters) as light and depth in sapphire glass
-        let body = mix(mix(rim2, rim1, 0.3 + 0.5 * l), [1.0; 3], 0.18 + 0.3 * (1.0 - v) * l);
-        cv.over(i, body, k * (0.72 + 0.12 * s));
+        let o = c3([px.0[0], px.0[1], px.0[2]]);
+        if mono {
+            // the symbol's internal shading (folds, letters) as light and depth in sapphire glass
+            let l = 0.3 * o[0] + 0.59 * o[1] + 0.11 * o[2];
+            cv.over(i, mix(mix(rim2, rim1, 0.3 + 0.5 * l), [1.0; 3], 0.18 + 0.3 * (1.0 - v) * l), k * (0.72 + 0.12 * s));
+        } else {
+            // its own colours, nearly opaque so they hold at 16px, a touch lighter at the top
+            cv.over(i, mix(o, [1.0; 3], 0.1 * (1.0 - v) * s), k * (0.9 + 0.08 * s));
+        }
         let t = (u + v - 0.8) / 0.08;
         cv.over(i, [1.0; 3], (-t * t).exp() * 0.25 * k * s);
     }
@@ -890,7 +1106,10 @@ fn mesh(src: &RgbaImage, acc: C3, s: f32, seed: u32) -> RgbaImage {
         [hue(acc, j(1) * 0.3, 0.9, 0.58), hue(acc, -16.0 + j(2) * 0.3, 0.95, 0.66), hue(acc, 16.0 + j(3) * 0.3, 0.88, 0.46), hue(acc, -34.0 + j(4) * 0.3, 0.9, 0.6)]
     };
     let (p1, p2) = (hash(seed) * 6.0, hash(seed + 9) * 6.0);
+    // drop an app tile's own card (as the other styles do) so the mesh lands on the symbol, not a block
+    let src = &subject(src);
     let a = alpha(src);
+    let ml = mean_color(src).1;
     let glow = blur(&a, n, (nf * 0.04) as usize);
     let mut cv = Canvas::new(n);
     let sm = |t: f32| t * t * (3.0 - 2.0 * t);
@@ -909,10 +1128,16 @@ fn mesh(src: &RgbaImage, acc: C3, s: f32, seed: u32) -> RgbaImage {
     for (i, px) in src.pixels().enumerate() {
         let (u, v) = (((i % n) as f32 + 0.5) / nf, ((i / n) as f32 + 0.5) / nf);
         let orig = c3([px.0[0], px.0[1], px.0[2]]);
-        // near-white, low-saturation detail (a cloud, a page) stays white so symbols keep their contrast
+        // light, low-saturation detail (a cloud, a page, a letter) stays as-is so symbols keep their contrast
         let (_, sat, light) = to_hsl(orig);
-        let keep = smooth(0.72, 0.9, light) * (1.0 - smooth(0.25, 0.5, sat));
-        cv.over(i, mix(orig, mesh_at(u, v), s * (1.0 - keep)), a[i]);
+        let keep = smooth(0.6, 0.85, light) * (1.0 - smooth(0.35, 0.7, sat));
+        // carry the source's light/dark pattern into the mesh, so an orange mark on a black folder still reads
+        let l = 0.3 * orig[0] + 0.59 * orig[1] + 0.11 * orig[2];
+        let m = scale3(mesh_at(u, v), (1.0 + 0.9 * (l - ml)).clamp(0.55, 1.4));
+        // blend, then put the saturation back: an RGB mix of red and blue passes through grey
+        let (h, bs, bl) = to_hsl(mix(orig, m, s * (1.0 - keep)));
+        let c = if keep < 1.0 { from_hsl(h, bs.max(sat.max(to_hsl(m).1) * (1.0 - keep)), bl) } else { orig };
+        cv.over(i, c, a[i]);
     }
     cv.image()
 }
@@ -920,12 +1145,15 @@ fn mesh(src: &RgbaImage, acc: C3, s: f32, seed: u32) -> RgbaImage {
 fn skeuo(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
     let n = src.width() as usize;
     let nf = n as f32;
-    let src = subject(src);
+    let icon = place_fit(&subject(src), 0.58);
+    let a = alpha(&icon);
     let mut cv = Canvas::new(n);
     let inset = 0.09;
     let tile = tile_cov(n, inset, 0.2);
     drop_shadow(&mut cv, &tile, (nf * 0.035) as i32, (nf * 0.03) as usize, 0.55 * s);
-    let metal = mix([0.78, 0.79, 0.82], acc, 0.18);
+    // light symbols (white cloud, page) would vanish on silver: brushed gunmetal plate instead
+    let gun = smooth(0.68, 0.76, mean_color(&icon).1);
+    let metal = mix(mix([0.78, 0.79, 0.82], acc, 0.18), mix([0.2, 0.22, 0.25], acc, 0.08), gun);
     for i in 0..n * n {
         if tile[i] <= 0.0 {
             continue;
@@ -936,18 +1164,14 @@ fn skeuo(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
         let k = 1.1 - 0.3 * v + brushed * s;
         let mut c = scale3(metal, k);
         let d = sd_rrect(u, v, (inset, inset, 1.0 - inset, 1.0 - inset), 0.2) * nf;
-        if d > -4.0 {
-            // rim: highlight fades smoothly into shade, no seam at mid height
-            let t = smooth(0.2, 0.8, v);
-            c = mix(mix(c, [1.0; 3], 0.5 * s), scale3(c, 1.0 - 0.35 * s), t);
-        }
+        // rim: blended in over ~4px (no hard band edge); highlight fades into shade, no seam at mid height
+        let t = smooth(0.2, 0.8, v);
+        c = mix(c, mix(mix(c, [1.0; 3], 0.5 * s), scale3(c, 1.0 - 0.35 * s), t), smooth(-6.0, -2.0, d));
         cv.over(i, c, tile[i]);
-        // studio gloss on the top half
-        let gloss = (1.0 - ((u - 0.5) / 0.55).hypot((v - 0.18) / 0.32)).clamp(0.0, 1.0);
-        cv.over(i, [1.0; 3], gloss * 0.35 * s * tile[i]);
+        // studio gloss: one continuous fade down the plate, soft at the sides, no cutoff line
+        let gloss = smooth(0.65, 0.2, v) * (1.0 - ((u - 0.5) / 0.62).powi(2)).max(0.0);
+        cv.over(i, [1.0; 3], gloss * 0.3 * s * tile[i]);
     }
-    let icon = place_fit(&src, 0.58);
-    let a = alpha(&icon);
     // mounted on the plate: a tight, dark contact shadow plus a soft ambient one
     drop_shadow(&mut cv, &a, (nf * 0.006).max(1.0) as i32, (nf * 0.005).max(1.0) as usize, 0.7 * s);
     drop_shadow(&mut cv, &a, (nf * 0.02) as i32, (nf * 0.02) as usize, 0.3 * s);
@@ -958,8 +1182,7 @@ fn skeuo(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
         }
         let v = ((i / n) as f32 + 0.5) / nf;
         let c = c3([px.0[0], px.0[1], px.0[2]]);
-        let shade = 0.5 - v; // positive at the top
-        let c = if shade > 0.0 { mix(c, [1.0; 3], shade * 0.45 * s) } else { scale3(c, 1.0 + shade * 0.4 * s) };
+        let c = scale3(mix(c, [1.0; 3], smooth(0.65, 0.2, v) * 0.22 * s), 1.0 - smooth(0.35, 0.95, v) * 0.2 * s);
         cv.over(i, c, a[i]);
     }
     // embossed bevel: broad light/shade on the edges, then a crisp 1px specular line on top
@@ -980,7 +1203,8 @@ fn neu(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
     let n = src.width() as usize;
     let nf = n as f32;
     let base = hue(acc, 0.0, 0.16, 0.86);
-    let dark = scale3(base, 0.74);
+    // a deep shade: soft relief on a light plate fades first when the icon is scaled down
+    let dark = scale3(base, 0.5);
     let mut cv = Canvas::new(n);
     let src = subject(src);
     let plate = tile_cov(n, 0.07, 0.22);
@@ -1001,11 +1225,25 @@ fn neu(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
     let icon = place_fit(&src, 0.58);
     let a = alpha(&icon);
     let ba = blur(&a, n, (nf * 0.01) as usize + 1);
-    let o = (d / 2).max(1);
+    let o = ((d * 3) / 4).max(1); // a wider inset shadow/light band survives the 16px downscale
     let (sd, sl) = (shifted(&ba, n, o, o), shifted(&ba, n, -o, -o));
     let lum: Vec<f32> = icon.pixels().map(|p| (0.3 * p.0[0] as f32 + 0.59 * p.0[1] as f32 + 0.11 * p.0[2] as f32) / 255.0 * (p.0[3] as f32 / 255.0)).collect();
-    let lumb = blur(&lum, n, (nf * 0.004) as usize + 1);
-    let lb = |x: usize, y: usize| lumb[y * n + x];
+    // interior height: RGB distance from the icon's mean colour, signed by luminance, so a light
+    // symbol on a coloured body (white cloud on a blue folder) rises and a dark one sinks
+    let (mc, ml) = mean_color(&icon);
+    let height: Vec<f32> = icon
+        .pixels()
+        .zip(&a)
+        .map(|(p, &k)| {
+            let c = c3([p.0[0], p.0[1], p.0[2]]);
+            let dist = ((c[0] - mc[0]).powi(2) + (c[1] - mc[1]).powi(2) + (c[2] - mc[2]).powi(2)).sqrt() / 3f32.sqrt();
+            let l = 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+            dist * if l < ml { -1.0 } else { 1.0 } * k
+        })
+        .collect();
+    let r = (nf * 0.004) as usize + 1;
+    let (lumb, hb) = (blur(&lum, n, r), blur(&height, n, r));
+    let lb = |x: usize, y: usize| 0.5 * lumb[y * n + x] + hb[y * n + x];
     let eo = ((nf * 0.006) as usize).max(1);
     for y in 0..n {
         for x in 0..n {
@@ -1017,8 +1255,14 @@ fn neu(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
             cv.over(i, dark, a[i] * (1.0 - sd(x, y)) * 0.9);
             cv.over(i, [1.0; 3], a[i] * (1.0 - sl(x, y)) * 0.8);
             // inner detail (e.g. a white cloud on a folder) as raised relief, lit from the top-left
-            let e = (lb(x.saturating_sub(eo), y.saturating_sub(eo)) - lb((x + eo).min(n - 1), (y + eo).min(n - 1))) * 2.4 * (0.4 + s);
-            cv.over(i, [1.0; 3], (lum[i] - 0.55).max(0.0) * 0.5 * a[i]);
+            let e = (lb(x.saturating_sub(eo), y.saturating_sub(eo)) - lb((x + eo).min(n - 1), (y + eo).min(n - 1))) * 5.0 * (0.4 + s);
+            // raised areas a shade lighter, recessed ones darker: detail reads even where edges are soft
+            let h = height[i];
+            if h > 0.0 {
+                cv.over(i, [1.0; 3], (h * 1.4).min(0.65) * a[i]);
+            } else {
+                cv.over(i, dark, (-h * 1.4).min(0.65) * a[i]);
+            }
             if e > 0.0 {
                 cv.over(i, [1.0; 3], (e * a[i]).min(0.85));
             } else {
@@ -1033,32 +1277,63 @@ fn line(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
     let n = src.width() as usize;
     let src = &place_fit(&subject(src), 0.8);
     let a = alpha(src);
-    // Sobel on a lightly blurred luminance: fewer stray interior dots from noise and dithering
-    let lum: Vec<f32> = src.pixels().map(|p| (0.3 * p.0[0] as f32 + 0.59 * p.0[1] as f32 + 0.11 * p.0[2] as f32) / 255.0).collect();
-    let lum = blur(&lum, n, (n / 256).max(1));
+    // Sobel on lightly blurred premultiplied R, G, B and alpha; the strongest channel wins, so a
+    // colour change at equal brightness (blue on green) still draws a line
+    let br = (n / 256).max(1);
+    let chans: Vec<Vec<f32>> = (0..4).map(|c| blur(&src.pixels().map(|p| p.0[c] as f32 / 255.0 * if c < 3 { p.0[3] as f32 / 255.0 } else { 1.0 }).collect::<Vec<_>>(), n, br)).collect();
     let at = |v: &[f32], x: i64, y: i64| if x < 0 || y < 0 || x >= n as i64 || y >= n as i64 { 0.0 } else { v[y as usize * n + x as usize] };
-    let mut mask = vec![false; n * n];
+    let mut grad = vec![(0.0f32, 0.0f32, 0.0f32); n * n]; // magnitude, gx, gy of the strongest channel
+    for y in 0..n as i64 {
+        for x in 0..n as i64 {
+            for ch in &chans {
+                let gx = at(ch, x + 1, y - 1) + 2.0 * at(ch, x + 1, y) + at(ch, x + 1, y + 1) - at(ch, x - 1, y - 1) - 2.0 * at(ch, x - 1, y) - at(ch, x - 1, y + 1);
+                let gy = at(ch, x - 1, y + 1) + 2.0 * at(ch, x, y + 1) + at(ch, x + 1, y + 1) - at(ch, x - 1, y - 1) - 2.0 * at(ch, x, y - 1) - at(ch, x + 1, y - 1);
+                let g = gx.hypot(gy); // gx, gy weighted equally: horizontal edges count as much as vertical
+                let cell = &mut grad[y as usize * n + x as usize];
+                if g > cell.0 {
+                    *cell = (g, gx, gy);
+                }
+            }
+        }
+    }
+    // adaptive: 0.28, lower for faint icons so their detail still shows
+    let peak = (0..n * n).filter(|&i| a[i] >= 0.5).map(|i| grad[i].0).fold(0.0f32, f32::max);
+    let thr = (0.6 * peak).clamp(0.08, 0.28);
+    let gm = |x: i64, y: i64| if x < 0 || y < 0 || x >= n as i64 || y >= n as i64 { 0.0 } else { grad[y as usize * n + x as usize].0 };
+    let (mut mask, mut sil) = (vec![false; n * n], vec![false; n * n]);
     for y in 0..n as i64 {
         for x in 0..n as i64 {
             if at(&a, x, y) < 0.5 {
                 continue;
             }
-            // a 2px band inside the silhouette, so the speck filter never mistakes it for noise
+            // a 2px band inside the silhouette keeps the outline closed
             let outline = [(1, 0), (-1, 0), (0, 1), (0, -1), (2, 0), (-2, 0), (0, 2), (0, -2)].iter().any(|(dx, dy)| at(&a, x + dx, y + dy) < 0.5);
-            let gx = at(&lum, x + 1, y - 1) + 2.0 * at(&lum, x + 1, y) + at(&lum, x + 1, y + 1) - at(&lum, x - 1, y - 1) - 2.0 * at(&lum, x - 1, y) - at(&lum, x - 1, y + 1);
-            let gy = at(&lum, x - 1, y + 1) + 2.0 * at(&lum, x, y + 1) + at(&lum, x + 1, y + 1) - at(&lum, x - 1, y - 1) - 2.0 * at(&lum, x, y - 1) - at(&lum, x + 1, y - 1);
-            mask[y as usize * n + x as usize] = outline || gx.hypot(gy) > 0.5; // gx, gy weighted equally: horizontal edges count as much as vertical
+            let (g, gx, gy) = grad[y as usize * n + x as usize];
+            // thin to the ridge across the edge: one line per edge instead of a band that bloats into blobs
+            let (dx, dy) = if gx.abs() > 2.0 * gy.abs() { (1, 0) } else if gy.abs() > 2.0 * gx.abs() { (0, 1) } else if gx * gy > 0.0 { (1, 1) } else { (1, -1) };
+            let ridge = g >= gm(x + dx, y + dy) && g >= gm(x - dx, y - dy);
+            mask[y as usize * n + x as usize] = outline || (g > thr && ridge);
+            sil[y as usize * n + x as usize] = outline;
         }
     }
-    // morphological closing bridges small gaps, then lone specks are dropped
-    let k = (n / 96).max(1) as i64;
-    let mask = morph(&morph(&mask, n, k, true), n, k, false);
-    let edges = despeckle(&mask, n, (n / 64).max(2) as i64, 6);
-    // solid ~3px strokes at 256: continuous contours that survive the 64/32/16px downscales
-    let w = n as f32 * 0.0117 * (0.85 + 0.3 * s);
-    let r = (w / 2.0 + 1.0).ceil() as i64;
+    // a 1px closing bridges hairline gaps without welding neighbouring strokes together
+    let k = (n / 256).max(1) as i64;
+    let mut mask = morph(&morph(&mask, n, k, true), n, k, false);
+    // drop only true specks (tiny islands); thin letters and long arcs stay whole
+    let min_span = (n / 40).max(3);
+    drop_islands(&mut mask, n, true, |m| {
+        let (xs, ys) = (m.iter().map(|i| i % n), m.iter().map(|i| i / n));
+        let span = (xs.clone().max().unwrap() - xs.min().unwrap()).max(ys.clone().max().unwrap() - ys.min().unwrap());
+        span >= min_span
+    });
+    let edges: Vec<(usize, usize)> = (0..n * n).filter(|&i| mask[i]).map(|i| (i % n, i / n)).collect();
+    // silhouette strokes 2.5-3.5% of the canvas (~8px at 256): still a visible line after the 32/16px
+    // downscales; interior detail at 60% so dense marks (a logo's ribbons) stay open instead of a blob
+    let w_out = (n as f32 * 0.03 * (0.85 + 0.3 * s)).max(1.5);
+    let r = (w_out / 2.0 + 1.0).ceil() as i64;
     let mut cov = vec![0.0f32; n * n];
     for (ex, ey) in edges {
+        let w = if sil[ey * n + ex] { w_out } else { (w_out * 0.6).max(1.5) };
         let (ex, ey) = (ex as i64, ey as i64);
         for dy in -r..=r {
             for dx in -r..=r {
@@ -1083,6 +1358,117 @@ fn line(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rb(im: &mut RgbaImage) {
+        let d = Prep::default();
+        remove_background(im, BgRemoveMode::AutoCorners, d.bg_tolerance, d.bg_feather);
+    }
+
+    #[test]
+    fn soft_key_ramps_edges_and_global_mode_clears_holes() {
+        // white bg, black ring with a white hole, one near-white anti-aliased pixel on the edge
+        let mut im = RgbaImage::from_pixel(32, 32, image::Rgba([255, 255, 255, 255]));
+        for y in 8..24 {
+            for x in 8..24 {
+                if !(12..20).contains(&x) || !(12..20).contains(&y) {
+                    im.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+                }
+            }
+        }
+        im.put_pixel(7, 16, image::Rgba([160, 160, 160, 255])); // dist 0.37: inside the ramp
+        let mut a = im.clone();
+        remove_background(&mut a, BgRemoveMode::AutoCorners, 0.28, 0.2);
+        assert_eq!(a.get_pixel(0, 0).0[3], 0);
+        let edge = a.get_pixel(7, 16).0[3];
+        assert!(edge > 0 && edge < 255, "edge alpha ramps, got {edge}");
+        assert_eq!(a.get_pixel(10, 10).0[3], 255, "ink kept");
+        assert_eq!(a.get_pixel(16, 16).0[3], 255, "corner flood keeps the enclosed hole");
+        let mut g = im.clone();
+        remove_background(&mut g, BgRemoveMode::GlobalKey, 0.28, 0.2);
+        assert_eq!(g.get_pixel(16, 16).0[3], 0, "global key clears the hole");
+        assert_eq!(g.get_pixel(10, 10).0[3], 255);
+        let mut off = im.clone();
+        remove_background(&mut off, BgRemoveMode::Off, 0.28, 0.2);
+        assert_eq!(off, im);
+        // zero feather is a hard step, no NaN
+        remove_background(&mut im, BgRemoveMode::GlobalKey, 0.4, 0.0);
+        assert_eq!(im.get_pixel(7, 16).0[3], 0);
+        assert_eq!(im.get_pixel(10, 10).0[3], 255);
+    }
+
+    #[test]
+    fn premultiplied_resize_has_no_dark_halo() {
+        // opaque white disc on transparent *black*: straight-alpha resizing greys the rim
+        let im = RgbaImage::from_fn(64, 64, |x, y| {
+            let d = ((x as f32 - 31.5).powi(2) + (y as f32 - 31.5).powi(2)).sqrt();
+            if d < 20.0 { image::Rgba([255, 255, 255, 255]) } else { image::Rgba([0, 0, 0, 0]) }
+        });
+        let r = resize_premul(&im, 23, 23);
+        assert!(r.pixels().filter(|p| p.0[3] > 0).all(|p| p.0[0] >= 250), "rim stays white");
+    }
+
+    #[test]
+    fn bad_buffers_and_empty_images_are_errors() {
+        assert!(from_rgba(4, 4, vec![0; 10]).is_err());
+        assert!(from_rgba(0, 0, vec![]).is_err());
+        assert_eq!(from_rgba(2, 1, vec![9; 8]).unwrap().dimensions(), (2, 1));
+        let mut e = RgbaImage::new(0, 0);
+        remove_background(&mut e, BgRemoveMode::AutoCorners, 0.28, 0.2);
+        remove_background(&mut e, BgRemoveMode::GlobalKey, 0.28, 0.2);
+        assert_eq!(preprocess(&e, &Prep { bg_mode: BgRemoveMode::AutoCorners, ..Default::default() }).dimensions(), (WORK, WORK));
+    }
+
+    #[test]
+    fn ico_load_picks_the_largest_frame_even_when_png_bpp_is_zero() {
+        let png = |n: u32, c: u8| {
+            let mut v = Vec::new();
+            RgbaImage::from_pixel(n, n, image::Rgba([c, c, c, 255])).write_to(&mut std::io::Cursor::new(&mut v), image::ImageFormat::Png).unwrap();
+            v
+        };
+        let (small, big) = (png(16, 10), png(64, 200));
+        let mut ico = vec![0, 0, 1, 0, 2, 0];
+        let mut off = 6 + 32;
+        for (n, bpp, data) in [(16u8, 32u16, &small), (64, 0, &big)] {
+            ico.extend_from_slice(&[n, n, 0, 0, 1, 0]);
+            ico.extend_from_slice(&bpp.to_le_bytes());
+            ico.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            ico.extend_from_slice(&(off as u32).to_le_bytes());
+            off += data.len();
+        }
+        ico.extend_from_slice(&small);
+        ico.extend_from_slice(&big);
+        let path = std::env::temp_dir().join(format!("glyph-test-{}.ico", std::process::id()));
+        std::fs::write(&path, &ico).unwrap();
+        let im = load_picture(&path.to_string_lossy());
+        std::fs::remove_file(&path).ok();
+        let im = im.unwrap();
+        assert_eq!(im.dimensions(), (64, 64));
+        assert_eq!(im.get_pixel(5, 5).0[0], 200);
+    }
+
+    #[test]
+    fn ico_bmp_frame_over_256_loads_despite_wrapped_directory_size() {
+        // a 300px 32-bit BMP frame; the one-byte directory size wraps to 300 & 255 = 44
+        let n = 300u32;
+        let mut dib = Vec::new();
+        for v in [40u32, n, n * 2] {
+            dib.extend_from_slice(&v.to_le_bytes());
+        }
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&32u16.to_le_bytes());
+        dib.extend_from_slice(&[0; 24]);
+        for _ in 0..n * n {
+            dib.extend_from_slice(&[30, 60, 90, 255]); // BGRA
+        }
+        dib.extend(std::iter::repeat_n(0u8, (n.div_ceil(32) * 4 * n) as usize)); // AND mask
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 44, 44, 0, 0, 1, 0, 32, 0];
+        ico.extend_from_slice(&(dib.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&dib);
+        let im = ico_best_frame(&ico).unwrap().to_rgba8();
+        assert_eq!(im.dimensions(), (n, n));
+        assert_eq!(im.get_pixel(10, 10).0, [90, 60, 30, 255]);
+    }
 
     fn sample() -> RgbaImage {
         // white square on red background: exercises bg removal and every style
@@ -1119,14 +1505,14 @@ mod tests {
     fn background_removal_lifts_glyph_off_solid_card() {
         // white card, no rim (corners already transparent: the old corner fill did nothing)
         let mut im = card_icon([250, 250, 250], None, [20, 90, 230]);
-        remove_background(&mut im);
+        rb(&mut im);
         assert_eq!(im.get_pixel(64, 20).0[3], 0, "white card fill removed");
         assert_eq!(im.get_pixel(20, 64).0[3], 0, "card edge removed");
         assert_eq!(im.get_pixel(46, 64).0[3], 255, "glyph kept");
         assert_eq!(im.get_pixel(80, 64).0[3], 255, "glyph kept");
         // Illustrator-style: dark card with an orange rim and orange letters of the same colour
         let mut im = card_icon([51, 0, 0], Some([255, 154, 0]), [255, 154, 0]);
-        remove_background(&mut im);
+        rb(&mut im);
         assert_eq!(im.get_pixel(64, 22).0[3], 0, "card fill removed");
         assert_eq!(im.get_pixel(64, 10).0[3], 0, "rim removed");
         assert_eq!(im.get_pixel(122, 64).0[3], 0, "rim removed on the other side");
@@ -1166,7 +1552,7 @@ mod tests {
                 im.put_pixel(x, y, image::Rgba([30, 120, 210, 255]));
             }
         }
-        remove_background(&mut im);
+        rb(&mut im);
         assert_eq!(im.get_pixel(60, 60).0[3], 0, "lighter top of the card removed");
         assert_eq!(im.get_pixel(128, 210).0[3], 0, "darker bottom of the card removed");
         assert_eq!(im.get_pixel(128, 236).0[3], 0, "drop shadow removed");
@@ -1188,28 +1574,28 @@ mod tests {
             }
         }
         let before = im.pixels().filter(|p| p.0[3] > 0).count();
-        remove_background(&mut im);
+        rb(&mut im);
         assert_eq!(im.pixels().filter(|p| p.0[3] > 0).count(), before);
         // a flat disc with nothing on it stays too (removing it would erase the icon)
         let mut im = card_icon([10, 132, 255], None, [10, 132, 255]);
-        remove_background(&mut im);
+        rb(&mut im);
         assert_eq!(im.get_pixel(64, 64).0[3], 255);
     }
 
     #[test]
     fn background_removal_clears_corners_keeps_subject() {
         let mut im = sample();
-        remove_background(&mut im);
+        rb(&mut im);
         assert_eq!(im.get_pixel(0, 0).0[3], 0);
         assert_eq!(im.get_pixel(32, 32).0[3], 255);
     }
 
     #[test]
     fn every_style_produces_a_visible_square_image() {
-        let pre = preprocess(&sample(), &Prep { remove_bg: true, ..Default::default() });
+        let pre = preprocess(&sample(), &Prep { bg_mode: BgRemoveMode::AutoCorners, ..Default::default() });
         let small = imageops::resize(&pre, 96, 96, imageops::FilterType::Triangle);
         for st in Style::ALL {
-            let req = StyleRequest { style: st, strength: 0.8, accent: [139, 124, 246], prompt: "neon".into(), seed: 3 };
+            let req = StyleRequest { style: st, strength: 0.8, accent: [139, 124, 246], prompt: "neon".into(), seed: 3, mono: false };
             let out = LocalShader.stylize(&small, &req).unwrap();
             assert_eq!((out.width(), out.height()), (96, 96));
             assert!(out.pixels().filter(|p| p.0[3] > 200).count() > 50, "{st:?} is empty");
@@ -1233,7 +1619,7 @@ mod tests {
     }
 
     fn req(style: Style) -> StyleRequest {
-        StyleRequest { style, strength: 1.0, accent: [10, 132, 255], prompt: String::new(), seed: 1 }
+        StyleRequest { style, strength: 1.0, accent: [10, 132, 255], prompt: String::new(), seed: 1, mono: false }
     }
 
     fn luma(p: &image::Rgba<u8>) -> f32 {
@@ -1327,6 +1713,130 @@ mod tests {
         assert!(out.get_pixel(1, 1).0[3] < 40);
     }
 
+
+    /// A plain disc of `c` on transparent: a symbol with nothing on it (strip_card leaves it alone).
+    fn disc(n: u32, c: [u8; 3]) -> RgbaImage {
+        RgbaImage::from_fn(n, n, |x, y| {
+            let d = (x as f32 - n as f32 / 2.0 + 0.5).hypot(y as f32 - n as f32 / 2.0 + 0.5);
+            if d < n as f32 * 0.4 { image::Rgba([c[0], c[1], c[2], 255]) } else { image::Rgba([0, 0, 0, 0]) }
+        })
+    }
+
+    #[test]
+    fn every_shader_draws_dark_and_light_icons() {
+        // dark: charcoal card with an orange mark; light: a white cloud-ish disc
+        let dark = card_icon([28, 28, 34], None, [230, 110, 70]);
+        let light = disc(128, [250, 250, 252]);
+        for (name, icon) in [("dark", &dark), ("light", &light)] {
+            for st in Style::ALL {
+                let out = LocalShader.stylize(icon, &req(st)).unwrap();
+                let solid: Vec<f32> = out.pixels().filter(|p| p.0[3] > 200).map(luma).collect();
+                assert!(solid.len() > 128 * 128 / 100, "{st:?} on the {name} icon is (nearly) empty: {} px", solid.len());
+                let spread = solid.iter().cloned().fold(0.0, f32::max) - solid.iter().cloned().fold(255.0, f32::min);
+                // plate styles must shade; Line is one stroke colour and Mesh keeps a white symbol white
+                assert!(matches!(st, Style::Line | Style::Mesh) || spread > 15.0, "{st:?} on the {name} icon is flat (luma spread {spread})");
+            }
+        }
+    }
+
+    #[test]
+    fn glass_keeps_symbol_colours_unless_mono() {
+        let red = disc(128, [220, 40, 40]);
+        let c = LocalShader.stylize(&red, &req(Style::Glass)).unwrap().get_pixel(64, 70).0;
+        assert!(c[0] > c[2] + 60, "symbol keeps its red: {c:?}");
+        let m = LocalShader.stylize(&red, &StyleRequest { mono: true, ..req(Style::Glass) }).unwrap().get_pixel(64, 70).0;
+        assert!(m[2] > m[0] + 40, "monochrome tint turns it sapphire: {m:?}");
+    }
+
+    #[test]
+    fn glass_darkens_the_plate_behind_light_glyphs() {
+        // a point on the plate just outside the fitted disc
+        let at = |c: [u8; 3]| luma(LocalShader.stylize(&disc(128, c), &req(Style::Glass)).unwrap().get_pixel(64, 64 + 42));
+        let (behind_white, behind_navy) = (at([250, 250, 250]), at([20, 40, 90]));
+        assert!(behind_white + 10.0 < behind_navy, "plate behind white {behind_white} vs navy {behind_navy}");
+    }
+
+    #[test]
+    fn skeuomorphism_uses_gunmetal_under_light_symbols() {
+        let plate = |c: [u8; 3]| luma(LocalShader.stylize(&disc(128, c), &req(Style::Skeuo)).unwrap().get_pixel(64, 18)); // open plate above the symbol
+        let (white, blue) = (plate([250, 250, 250]), plate([30, 110, 230]));
+        assert!(white + 60.0 < blue, "gunmetal {white} vs silver {blue}");
+    }
+
+    #[test]
+    fn line_draws_colour_edges_of_equal_brightness() {
+        // full-bleed tile, blue left, green right, same luminance: a luminance-only Sobel sees nothing
+        let im = RgbaImage::from_fn(128, 128, |x, _| if x < 64 { image::Rgba([0, 0, 255, 255]) } else { image::Rgba([0, 48, 0, 255]) });
+        let out = LocalShader.stylize(&im, &req(Style::Line)).unwrap();
+        let hits = (40..88).filter(|&y| (58..70).any(|x| out.get_pixel(x, y).0[3] > 128)).count();
+        assert!(hits > 40, "seam between the colours drawn on {hits}/48 rows");
+    }
+
+    #[test]
+    fn mesh_drops_the_card_and_keeps_the_white_glyph() {
+        let out = LocalShader.stylize(&card_icon([28, 28, 34], None, [255, 255, 255]), &req(Style::Mesh)).unwrap();
+        assert!(out.get_pixel(64, 22).0[3] < 30, "card fill is gone, not a gradient block");
+        let g = out.get_pixel(46, 64).0;
+        assert!(g[3] > 200 && g.iter().take(3).all(|&c| c > 220), "white glyph stays crisp: {g:?}");
+    }
+
+    /// Glyph-G-like tile: transparent margin, solid black square backdrop, a metal frame that is
+    /// dark grey on the sides and bright silver top and bottom, a dark blue inner card, a blue glyph.
+    fn framed_tile() -> RgbaImage {
+        RgbaImage::from_fn(128, 128, |x, y| {
+            let (x, y) = (x as i32, y as i32);
+            if !(8..120).contains(&x) || !(8..120).contains(&y) {
+                return image::Rgba([0, 0, 0, 0]);
+            }
+            let (u, v) = (x as f32 - 63.5, y as f32 - 63.5);
+            let sq = |r: f32| ((u / r).abs().powi(5) + (v / r).abs().powi(5)).powf(0.2);
+            if sq(46.0) > 1.0 {
+                image::Rgba([20, 20, 22, 255])
+            } else if sq(36.0) > 1.0 {
+                let top = (v.abs() / 46.0).powi(2); // bright where the frame runs horizontally
+                let g = (50.0 + 160.0 * top * (1.0 - (u.abs() / 46.0).powi(4))) as u8;
+                image::Rgba([g, g, g.saturating_add(4), 255])
+            } else if (50..78).contains(&x) && (48..80).contains(&y) {
+                image::Rgba([40, 130, 240, 255])
+            } else {
+                image::Rgba([46, 54, 72, 255])
+            }
+        })
+    }
+
+    #[test]
+    fn strip_card_keeps_a_multi_tone_metal_frame_and_drops_the_backdrop() {
+        let mut im = framed_tile();
+        strip_card(&mut im);
+        assert_eq!(im.get_pixel(12, 64).0[3], 0, "solid black backdrop cleared");
+        for (x, y, side) in [(22, 64, "left"), (105, 64, "right"), (64, 22, "top"), (64, 105, "bottom")] {
+            assert!(im.get_pixel(x, y).0[3] > 200, "{side} side of the metal frame kept");
+        }
+        assert!(im.get_pixel(64, 64).0[3] > 200, "glyph kept");
+    }
+
+    #[test]
+    fn line_silhouette_strokes_are_thick_enough_for_16px() {
+        let out = LocalShader.stylize(&disc(256, [200, 60, 60]), &req(Style::Line)).unwrap();
+        let left = (0..128u32).filter(|&x| out.get_pixel(x, 128).0[3] > 128).count();
+        assert!(left as f32 >= 256.0 * 0.025, "outline stroke {left}px, want >= 2.5% of the canvas");
+        // 32px keeps a near-solid line; at 16px a 2.5-3.5% stroke is ~half a pixel, so ~50% alpha
+        for (px, min) in [(32u32, 200u8), (16, 120)] {
+            let t = imageops::resize(&out, px, px, imageops::FilterType::Triangle);
+            let top = t.pixels().map(|p| p.0[3]).max().unwrap();
+            assert!(top >= min, "outline at {px}px peaks at alpha {top}, want >= {min}");
+        }
+    }
+
+    #[test]
+    fn neumorphism_relief_still_reads_at_16px() {
+        let pre = preprocess(&cloud_folder(128), &Prep { scale: 1.0, ..Default::default() });
+        let out = LocalShader.stylize(&imageops::resize(&pre, 256, 256, imageops::FilterType::Triangle), &req(Style::Neu)).unwrap();
+        let tiny = imageops::resize(&out, 16, 16, imageops::FilterType::Triangle);
+        let inner: Vec<f32> = (4..12).flat_map(|y| (4..12).map(move |x| (x, y))).map(|(x, y)| luma(tiny.get_pixel(x, y))).collect();
+        let spread = inner.iter().cloned().fold(0.0, f32::max) - inner.iter().cloned().fold(255.0, f32::min);
+        assert!(spread > 30.0, "symbol relief at 16px spans only {spread} luma");
+    }
 
     #[test]
     fn tint_recolours_and_shadow_adds_soft_alpha_below() {

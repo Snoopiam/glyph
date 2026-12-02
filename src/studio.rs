@@ -3,7 +3,7 @@
 //! Styles and adjustments apply to every selected artboard; export / apply act on the focused one
 //! (Export .ICO writes one file per selected artboard).
 use crate::app::{App, Page};
-use crate::iconedit::{self, IconStylizerProvider, LocalShader, Prep, Style, StyleRequest};
+use crate::iconedit::{self, BgRemoveMode, IconStylizerProvider, LocalShader, Prep, Style, StyleRequest};
 use crate::pages::{elide, UV};
 use crate::state;
 use crate::theme::{self, btxt, f, p, toggle, txt, Kind};
@@ -89,6 +89,8 @@ pub struct Studio {
     pub accent: [u8; 3],
     pub style: Style,
     pub strength: f32,
+    /// Glass: tint the symbol in the accent instead of keeping its colours.
+    pub glass_mono: bool,
     pub prompt: String,
     pub seed: u32,
     pub backdrop: usize,
@@ -106,7 +108,7 @@ pub struct Studio {
     next_id: u64,
     assets: Option<Vec<PathBuf>>,
     asset_tex: HashMap<PathBuf, Option<TextureHandle>>,
-    previews_key: Option<(u64, usize, [u8; 3])>,
+    previews_key: Option<(u64, usize, [u8; 3], bool)>,
     previews: Vec<TextureHandle>,
 }
 
@@ -122,6 +124,7 @@ impl Default for Studio {
             accent: [10, 132, 255],
             style: Style::Glass,
             strength: 0.75,
+            glass_mono: false,
             prompt: String::new(),
             seed: 1,
             backdrop: 0,
@@ -197,7 +200,7 @@ impl Studio {
     }
 
     fn request(&self) -> StyleRequest {
-        StyleRequest { style: self.style, strength: self.strength, accent: self.accent, prompt: self.prompt.clone(), seed: self.seed }
+        StyleRequest { style: self.style, strength: self.strength, accent: self.accent, prompt: self.prompt.clone(), seed: self.seed, mono: self.glass_mono }
     }
 
     /// Synchronous styling of the given artboards, for the command layer.
@@ -298,7 +301,8 @@ impl Studio {
             }
         }
         // style card thumbnails from the focused artboard (or a sample folder)
-        let key = self.cur().map(|b| (b.id, b.version, self.accent)).unwrap_or((0, 0, self.accent));
+        // the Monochrome toggle is in the key, so flipping it redraws the Glass card at once
+        let key = self.cur().map(|b| (b.id, b.version, self.accent, self.glass_mono)).unwrap_or((0, 0, self.accent, self.glass_mono));
         if self.previews_key != Some(key) {
             self.previews_key = Some(key);
             let base = match self.cur().and_then(|b| b.before.as_ref()) {
@@ -308,7 +312,7 @@ impl Studio {
             self.previews = Style::ALL
                 .iter()
                 .filter_map(|&st| {
-                    let req = StyleRequest { style: st, strength: 0.8, accent: self.accent, prompt: String::new(), seed: 1 };
+                    let req = StyleRequest { style: st, strength: 0.8, accent: self.accent, prompt: String::new(), seed: 1, mono: self.glass_mono };
                     let im = LocalShader.stylize(&base, &req).ok()?;
                     Some(ctx.load_texture(format!("pv{st:?}"), egui::ColorImage::from_rgba_unmultiplied([96, 96], im.as_raw()), egui::TextureOptions::LINEAR))
                 })
@@ -374,8 +378,14 @@ pub fn spread_fields(old: &Prep, new: &Prep, p: &mut Prep) {
     if old.squircle != new.squircle {
         p.squircle = new.squircle;
     }
-    if old.remove_bg != new.remove_bg {
-        p.remove_bg = new.remove_bg;
+    if old.bg_mode != new.bg_mode {
+        p.bg_mode = new.bg_mode;
+    }
+    if old.bg_tolerance != new.bg_tolerance {
+        p.bg_tolerance = new.bg_tolerance;
+    }
+    if old.bg_feather != new.bg_feather {
+        p.bg_feather = new.bg_feather;
     }
     if old.shadow != new.shadow {
         p.shadow = new.shadow;
@@ -522,12 +532,12 @@ impl App {
             }
             None => it.src.clone(),
         };
-        match winsys::load_icon_large(&src) {
-            Some(r) => {
-                self.studio.set_source(iconedit::from_rgba(r.w, r.h, r.px), it.name.clone(), Some(it.id.clone()));
+        match winsys::load_icon_large(&src).map(|r| iconedit::from_rgba(r.w, r.h, r.px)) {
+            Some(Ok(img)) => {
+                self.studio.set_source(img, it.name.clone(), Some(it.id.clone()));
                 self.page = Page::IconEditor;
             }
-            None => self.toast("Couldn't read that icon", true),
+            _ => self.toast("Couldn't read that icon", true),
         }
     }
 
@@ -1073,6 +1083,14 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(btxt("Style strength", 13.0, p.text));
                 theme::slider(ui, &mut st.strength, 0.0..=1.0, true);
+                if st.style == Style::Glass {
+                    ui.horizontal(|ui| {
+                        ui.label(txt("Monochrome tint", 12.5, p.text));
+                        if ui.with_layout(Layout::right_to_left(Align::Center), |ui| toggle(ui, &mut st.glass_mono)).inner.changed() {
+                            gen = n > 0 && !st.busy() && engine.is_local_shader();
+                        }
+                    });
+                }
                 ui.add_space(6.0);
                 let busy = st.busy();
                 let ready = n > 0 && !busy && issue.is_none();
@@ -1151,11 +1169,26 @@ impl App {
                         }
                     }
                 });
-                for (label, v) in [("Squircle mask", &mut np.squircle), ("Remove background", &mut np.remove_bg)] {
+                let mut rm = np.bg_mode != BgRemoveMode::Off;
+                for (label, v) in [("Squircle mask", &mut np.squircle), ("Remove background", &mut rm)] {
                     ui.horizontal(|ui| {
                         ui.label(txt(label, 12.5, p.text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| toggle(ui, v));
                     });
+                }
+                if rm != (np.bg_mode != BgRemoveMode::Off) {
+                    np.bg_mode = if rm { BgRemoveMode::AutoCorners } else { BgRemoveMode::Off };
+                }
+                if rm {
+                    // the board re-runs preprocess (Board::refresh) whenever its Prep differs
+                    let mut m = (np.bg_mode == BgRemoveMode::GlobalKey) as usize;
+                    if theme::segmented(ui, &mut m, &[("", "Corners"), ("", "Global key")]) {
+                        np.bg_mode = [BgRemoveMode::AutoCorners, BgRemoveMode::GlobalKey][m];
+                    }
+                    ui.label(btxt("Tolerance", 12.5, p.text));
+                    theme::slider(ui, &mut np.bg_tolerance, 0.0..=1.0, true);
+                    ui.label(btxt("Feather", 12.5, p.text));
+                    theme::slider(ui, &mut np.bg_feather, 0.0..=1.0, true);
                 }
                 if np != old {
                     if let Some(b) = st.cur_mut() {

@@ -474,7 +474,7 @@ mod tests {
         png(&RgbaImage::from_pixel(32, 32, image::Rgba([200, 30, 30, 255])))
     }
     fn req() -> StyleRequest {
-        StyleRequest { style: Style::Glass, strength: 0.75, accent: [10, 132, 255], prompt: "ocean night".into(), seed: 7 }
+        StyleRequest { style: Style::Glass, strength: 0.75, accent: [10, 132, 255], prompt: "ocean night".into(), seed: 7, mono: false }
     }
     fn red(im: &RgbaImage) -> bool {
         let p = im.get_pixel(32, 32).0;

@@ -839,7 +839,7 @@ mod tests {
         // 1. a styled icon from the built-in folder art
         let before = iconedit::preprocess(&crate::folderart::render(&Default::default(), 256), &Prep { squircle: true, shadow: 0.5, ..Default::default() });
         let small = image::imageops::resize(&before, 256, 256, image::imageops::FilterType::Lanczos3);
-        let styled = LocalShader.stylize(&small, &StyleRequest { style: Style::Glass, strength: 0.8, accent: [10, 132, 255], prompt: String::new(), seed: 7 }).unwrap();
+        let styled = LocalShader.stylize(&small, &StyleRequest { style: Style::Glass, strength: 0.8, accent: [10, 132, 255], prompt: String::new(), seed: 7, mono: false }).unwrap();
         let ico = root.join("styled.ico");
         iconedit::export_ico(&iconedit::finish(&styled, &Prep { shadow: 0.5, ..Default::default() }), &ico).unwrap();
         // 2. the .ico is real and multi-size

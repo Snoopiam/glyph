@@ -47,7 +47,7 @@ impl QuickLook {
             return;
         }
         // shortcut: runs on the UI thread (~tens of ms at 256px); move to a worker if a slow AI provider is plugged in here
-        let req = StyleRequest { style: s, strength: 0.8, accent, prompt: String::new(), seed: 1 };
+        let req = StyleRequest { style: s, strength: 0.8, accent, prompt: String::new(), seed: 1, mono: false };
         self.styled = self.base.as_ref().and_then(|b| LocalShader.stylize(b, &req).ok()).map(|i| square(&i, 256));
         self.style = self.styled.is_some().then_some(s);
     }
@@ -161,7 +161,7 @@ impl App {
             }
             None => it.src.clone(),
         };
-        self.ql.subject(format!("{}|{icon:?}", it.id), || winsys::load_icon_large(&src).map(|r| iconedit::from_rgba(r.w, r.h, r.px)));
+        self.ql.subject(format!("{}|{icon:?}", it.id), || winsys::load_icon_large(&src).and_then(|r| iconedit::from_rgba(r.w, r.h, r.px).ok()));
         let custom = self.store.changes.contains_key(&it.id);
         let sub = format!("{}{}", if custom { "Custom icon" } else { "Windows default" }, if it.admin { "  ·  needs admin" } else { "" });
         let id_arg = crate::actions::Cmd { code: String::new(), args: [("id".to_string(), it.id.clone())].into() }.text();
@@ -226,7 +226,7 @@ impl App {
         let cover = pr.icons.values().next().cloned();
         self.ql.subject(format!("prof|{}|{}|{cover:?}", pr.name, pr.icons.len()), || {
             let (fp, fi) = winsys::split_loc(cover.as_deref()?);
-            winsys::load_icon_large(&Src::File(fp, fi)).map(|r| iconedit::from_rgba(r.w, r.h, r.px))
+            winsys::load_icon_large(&Src::File(fp, fi)).and_then(|r| iconedit::from_rgba(r.w, r.h, r.px).ok())
         });
         let is_active = active == Some(i);
         let sub = format!("{} icons{}", pr.icons.len(), if is_active { "  ·  active" } else { "" });
