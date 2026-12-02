@@ -1,5 +1,5 @@
 ; Glyph — Icon Studio & Customizer for Windows: per-user installer (no admin prompt).
-; Build:  iscc /DAppVersion=0.1.2 /DBinDir=target\release /DIconFile=dist\glyph.ico /DOutDir=dist installer\glyph.iss
+; Build:  iscc /DAppVersion=0.1.3 /DBinDir=target\release /DIconFile=dist\glyph.ico /DOutDir=dist installer\glyph.iss
 ; (glyph.exe --export-icon dist\glyph.ico renders the icon.)
 
 #ifndef AppVersion
