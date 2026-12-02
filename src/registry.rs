@@ -28,8 +28,8 @@ pub struct Def {
 
 const ID: Arg = ("id", "Target id from targets.list, e.g. ft:.pdf, sys:thispc, dir:downloads, app:<shortcut path>", true, Kind::Text);
 const SCOPE: Arg = ("scope", "Which artboards: focused (default), selected or all", false, Kind::Choice(&["focused", "selected", "all"]));
-const ARTBOARD: Arg = ("artboard", "Artboard index from editor.list (default: the focused one)", false, Kind::Num(0.0, 11.0));
-const VIEWS: &[&str] = &["overview", "editor", "settings", "windows", "apps", "files", "live", "profiles"];
+const ARTBOARD: Arg = ("artboard", "Artboard index from editor.list (default: the focused one)", false, Kind::Num(0.0, 23.0));
+const VIEWS: &[&str] = &["overview", "editor", "settings", "windows", "apps", "files", "live", "profiles", "personalize", "troubleshoot"];
 const STYLES: &[&str] = &["glass", "mesh", "skeuo", "neu", "line"];
 // "live" stays accepted for old links: it opens the Live Folders page (no longer a Settings tab)
 const TABS: &[&str] = &["preferences", "personalize", "guard", "live", "troubleshoot", "backup", "ai", "about"];
@@ -84,7 +84,7 @@ pub const ACTIONS: &[Def] = &[
     Def {
         code: "editor.select",
         title: "Choose which artboards are selected (and focused)",
-        args: &[("artboards", "all, none, or indexes like 0,2", true, Kind::Text), ("focus", "Index to focus", false, Kind::Num(0.0, 11.0))],
+        args: &[("artboards", "all, none, or indexes like 0,2", true, Kind::Text), ("focus", "Index to focus", false, Kind::Num(0.0, 23.0))],
         mutating: false,
     },
     Def {
@@ -111,7 +111,7 @@ pub const ACTIONS: &[Def] = &[
         args: &[("style", "Style", true, Kind::Choice(STYLES)), ("strength", "Style strength", false, Kind::Num(0.0, 1.0)), ("prompt", "Prompt modifier, e.g. warm, neon, pastel", false, Kind::Text), SCOPE],
         mutating: false,
     },
-    Def { code: "editor.preview", title: "Get an artboard's result as a PNG picture", args: &[("size", "Pixels (default 256)", false, Kind::Num(16.0, 512.0)), ARTBOARD], mutating: false },
+    Def { code: "editor.preview", title: "Get an artboard's result as a PNG picture", args: &[("size", "Pixels (default 256)", false, Kind::Num(16.0, 1024.0)), ARTBOARD], mutating: false },
     Def {
         code: "editor.export",
         title: "Save artboards as .ico or .png (focused: path is a file; selected/all: path is a folder)",
@@ -219,8 +219,25 @@ impl Cmd {
             return Self::parse_uri(&s[SCHEME.len()..]).map(Cmd::resolved);
         }
         let mut toks = vec![];
-        let (mut cur, mut quoted, mut any) = (String::new(), false, false);
+        let (mut cur, mut quoted, mut any, mut slashes) = (String::new(), false, false, 0usize);
         for c in s.chars() {
+            if c == '\\' {
+                slashes += 1;
+                continue;
+            }
+            // Windows quoting: backslashes are literal (C:\Icons) unless they precede a quote, where
+            // 2n of them are n plus a closing/opening quote and 2n+1 are n plus a literal quote
+            if c == '"' {
+                cur.extend(std::iter::repeat_n('\\', slashes / 2));
+                if slashes % 2 == 1 {
+                    cur.push('"');
+                    slashes = 0;
+                    continue;
+                }
+            } else {
+                cur.extend(std::iter::repeat_n('\\', slashes));
+            }
+            slashes = 0;
             match c {
                 '"' => {
                     quoted = !quoted;
@@ -235,6 +252,7 @@ impl Cmd {
                 c => cur.push(c),
             }
         }
+        cur.extend(std::iter::repeat_n('\\', slashes));
         if any || !cur.is_empty() {
             toks.push(cur);
         }
@@ -284,8 +302,8 @@ impl Cmd {
     pub fn text(&self) -> String {
         let mut s = self.code.clone();
         for (k, v) in &self.args {
-            if v.contains(char::is_whitespace) || v.is_empty() {
-                s += &format!(" {k}=\"{v}\"");
+            if v.contains(char::is_whitespace) || v.is_empty() || v.contains('"') {
+                s += &format!(" {k}=\"{}\"", quote(v));
             } else {
                 s += &format!(" {k}={v}");
             }
@@ -311,15 +329,20 @@ impl Cmd {
     }
 
     pub fn flag(&self, k: &str) -> bool {
-        matches!(self.get(k), Some("true" | "1" | "yes" | "on"))
+        self.get(k).is_some_and(|v| ["true", "1", "yes", "on"].iter().any(|t| v.eq_ignore_ascii_case(t)))
     }
 
-    /// A number argument, checked against the registry's range (accepts 75% for 0.75).
+    /// A number argument, checked against the registry's range (accepts 75% for 0.75 on 0..1 args).
     pub fn num(&self, k: &str) -> Option<Result<f32, String>> {
-        let v = self.get(k)?;
+        let v = self.get(k)?.trim();
         let range = def(&self.code).and_then(|d| d.args.iter().find(|a| a.0 == k)).and_then(|a| if let Kind::Num(lo, hi) = a.3 { Some((lo as f32, hi as f32)) } else { None });
-        Some(v.trim_end_matches('%').parse::<f32>().map_err(|_| format!("`{k}` must be a number")).and_then(|x| {
-            let x = if v.ends_with('%') || (x > 1.0 && range.is_some_and(|r| r.1 <= 1.0)) { x / 100.0 } else { x };
+        let pct = v.ends_with('%');
+        Some(v.trim_end_matches('%').trim().parse::<f32>().ok().filter(|x| x.is_finite()).ok_or(format!("`{k}` must be a number")).and_then(|x| {
+            let x = match (pct, range) {
+                (false, _) => x,
+                (true, Some((_, hi))) if hi <= 1.0 => x / 100.0,
+                (true, _) => return Err(format!("`{k}` doesn't take a percentage")),
+            };
             match range {
                 Some((lo, hi)) if x < lo || x > hi => Err(format!("`{k}` must be between {lo} and {hi}")),
                 _ => Ok(x),
@@ -327,9 +350,32 @@ impl Cmd {
         }))
     }
 
+    /// A whole-number argument (an index or a size): range-checked like [`Cmd::num`], and
+    /// fractions are refused rather than truncated.
+    pub fn int(&self, k: &str) -> Option<Result<usize, String>> {
+        self.num(k).map(|r| r.and_then(|x| if x >= 0.0 && x.fract() == 0.0 { Ok(x as usize) } else { Err(format!("`{k}` must be a whole number, 0 or more")) }))
+    }
+
     pub fn needs_confirm(&self) -> bool {
         def(&self.code).is_some_and(|d| d.mutating) && !self.flag("dry_run")
     }
+}
+
+/// The inside of a quoted value for [`Cmd::text`], so [`Cmd::parse`] reads it back unchanged.
+fn quote(v: &str) -> String {
+    let mut out = String::with_capacity(v.len() + 2);
+    let mut slashes = 0;
+    for c in v.chars() {
+        if c == '"' {
+            // the n backslashes already written become 2n+1: n literal ones and an escaped quote
+            out.extend(std::iter::repeat_n('\\', slashes + 1));
+        }
+        slashes = if c == '\\' { slashes + 1 } else { 0 };
+        out.push(c);
+    }
+    // backslashes right before the closing quote are doubled so they stay literal
+    out.extend(std::iter::repeat_n('\\', slashes));
+    out
 }
 
 fn decode(s: &str) -> String {
@@ -427,9 +473,56 @@ mod tests {
     fn numbers_are_range_checked() {
         let c = Cmd::parse("editor.stylize style=glass strength=75%").unwrap();
         assert_eq!(c.num("strength"), Some(Ok(0.75)));
-        assert_eq!(Cmd::parse("editor.stylize style=glass strength=80").unwrap().num("strength"), Some(Ok(0.8)));
+        // out of range is refused, never silently divided by 100
+        assert!(Cmd::parse("editor.stylize style=glass strength=80").unwrap().num("strength").unwrap().is_err());
+        assert!(Cmd::parse("editor.preview size=50%").unwrap().num("size").unwrap().is_err(), "% only on 0..1 args");
+        for bad in ["NaN", "nan", "inf", "-inf", "infinity", "abc", ""] {
+            let c = Cmd::new("editor.stylize").with("strength", bad);
+            assert!(c.num("strength").is_none_or(|r| r.is_err()), "{bad} accepted");
+        }
+        assert!(Cmd::parse("editor.preview size=1024").unwrap().num("size").unwrap().is_ok());
+        assert!(Cmd::parse("editor.preview size=2048").unwrap().num("size").unwrap().is_err());
         assert!(Cmd::parse("editor.adjust scale=0.2").unwrap().num("scale").unwrap().is_err());
         assert!(Cmd::parse("folder.live_set preset=12").unwrap().num("preset").unwrap().is_err());
+    }
+
+    #[test]
+    fn whole_numbers_refuse_fractions_and_negatives() {
+        assert_eq!(Cmd::parse("editor.apply id=x artboard=23").unwrap().int("artboard"), Some(Ok(23)));
+        assert!(Cmd::parse("editor.apply id=x artboard=24").unwrap().int("artboard").unwrap().is_err());
+        assert!(Cmd::parse("editor.apply id=x artboard=1.5").unwrap().int("artboard").unwrap().is_err());
+        assert!(Cmd::parse("editor.apply id=x artboard=-1").unwrap().int("artboard").unwrap().is_err());
+        assert!(Cmd::parse("folder.live_set preset=NaN").unwrap().int("preset").unwrap().is_err());
+        assert_eq!(Cmd::parse("folder.live_set preset=9").unwrap().int("preset"), Some(Ok(9)));
+    }
+
+    #[test]
+    fn flags_ignore_case() {
+        for t in ["true", "True", "YES", "ON", "1"] {
+            assert!(Cmd::new("x").with("f", t).flag("f"), "{t}");
+        }
+        for f in ["false", "No", "off", "0", "maybe"] {
+            assert!(!Cmd::new("x").with("f", f).flag("f"), "{f}");
+        }
+    }
+
+    #[test]
+    fn escaped_quotes_round_trip() {
+        let c = Cmd::parse(r#"profile.save name="My \"best\" set""#).unwrap();
+        assert_eq!(c.get("name"), Some(r#"My "best" set"#));
+        for v in [r#"say "hi""#, r"C:\My Icons\", r"C:\Icons\pdf.ico", r#"a\"b"#, r#"""#, r"\\server\share x\"] {
+            let c = Cmd::new("profile.save").with("name", v);
+            assert_eq!(Cmd::parse(&c.text()).unwrap(), c, "{v} via {}", c.text());
+        }
+        // backslashes that don't precede a quote stay literal, unquoted too
+        assert_eq!(Cmd::parse(r"icon.apply id=x icon=C:\a\b.ico").unwrap().get("icon"), Some(r"C:\a\b.ico"));
+    }
+
+    #[test]
+    fn views_cover_every_nav_page() {
+        for v in ["personalize", "troubleshoot"] {
+            assert!(VIEWS.contains(&v));
+        }
     }
 
     #[test]

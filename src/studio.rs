@@ -68,7 +68,8 @@ pub struct Board {
     pub history: Vec<(Arc<RgbaImage>, Style)>,
     pub sel: bool,
     pub gen_prep: Option<Prep>,
-    busy: Option<Receiver<Result<RgbaImage, String>>>,
+    /// The worker's result, tagged with the style it was asked for (the dropdown may change meanwhile).
+    busy: Option<Receiver<(Style, Result<RgbaImage, String>)>>,
     last_prep: Option<Prep>,
     stale: bool,
     tex: Vec<TextureHandle>, // before, out, 64, 16
@@ -420,7 +421,7 @@ impl Studio {
             let (prov, req) = (self.provider.clone(), req.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let _ = tx.send(prov.stylize(&src, &req));
+                let _ = tx.send((req.style, prov.stylize(&src, &req)));
             });
             b.busy = Some(rx);
             b.gen_prep = Some(b.prep.clone());
@@ -450,13 +451,12 @@ impl Studio {
             self.auto_generate = false;
             self.generate_selected();
         }
-        let style = self.style;
         let engine = self.provider.name();
         let mut pending = false;
         for b in &mut self.boards {
             if let Some(rx) = &b.busy {
                 match rx.try_recv() {
-                    Ok(res) => {
+                    Ok((style, res)) => {
                         b.busy = None;
                         match res {
                             Ok(img) => b.accept(img, style),
@@ -464,7 +464,10 @@ impl Studio {
                         }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => pending = true,
-                    Err(_) => b.busy = None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        b.busy = None;
+                        self.errors.push(format!("{} · {engine}: the style worker stopped without a result", b.name));
+                    }
                 }
             }
             b.refresh();
@@ -751,8 +754,8 @@ enum CanvasAct {
 
 impl App {
     /// Load an existing icon (its custom icon if set, else Windows' current one) as an artboard.
-    pub fn send_to_editor(&mut self, id: &str) {
-        let Some(it) = self.find(id).cloned() else { return };
+    pub fn send_to_editor(&mut self, id: &str) -> Result<(), String> {
+        let it = self.find(id).cloned().ok_or(format!("No target `{id}`"))?;
         let src = match self.icon_of(id) {
             Some(loc) => {
                 let (p, i) = winsys::split_loc(&loc);
@@ -764,8 +767,9 @@ impl App {
             Some(Ok(img)) => {
                 self.studio.set_source(img, it.name.clone(), Some(it.id.clone()));
                 self.page = Page::IconEditor;
+                Ok(())
             }
-            _ => self.toast("Couldn't read that icon", true),
+            _ => Err("Couldn't read that icon".into()),
         }
     }
 
@@ -850,7 +854,11 @@ impl App {
 
     fn studio_add(&mut self, a: AssetRef) {
         match a {
-            AssetRef::Item(id) => self.send_to_editor(&id),
+            AssetRef::Item(id) => {
+                if let Err(e) = self.send_to_editor(&id) {
+                    self.toast(e, true);
+                }
+            }
             AssetRef::File(p) => self.studio_load_file(&p),
             AssetRef::Live => self.studio.set_source(crate::folderart::render(&self.store.live.design, iconedit::WORK), "Live Folder".into(), None),
         }

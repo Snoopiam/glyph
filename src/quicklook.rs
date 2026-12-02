@@ -184,7 +184,9 @@ impl App {
             },
             Some(1) => self.exec_ui(&codes[1], &ui.ctx().clone()),
             Some(2) => {
-                self.send_to_editor(&it.id);
+                if let Err(e) = self.send_to_editor(&it.id) {
+                    self.toast(e, true);
+                }
                 if let Some(s) = self.ql.style {
                     self.studio.style = s;
                     self.studio.auto_generate = true;

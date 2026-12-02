@@ -275,7 +275,9 @@ impl App {
                 self.studio.set_source(crate::folderart::render(&Default::default(), 256), "Folder Icon - Production".into(), None);
                 for name in ["Chrome", "Recycle Bin"] {
                     if let Some(id) = self.apps.iter().chain(&self.win).find(|i| i.name.contains(name)).map(|i| i.id.clone()) {
-                        self.send_to_editor(&id);
+                        if let Err(e) = self.send_to_editor(&id) {
+                            self.toast(e, true);
+                        }
                     }
                 }
                 let n = self.studio.boards.len();
