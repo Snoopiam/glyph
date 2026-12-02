@@ -327,14 +327,18 @@ impl App {
                 Ok(json!({"loaded": loaded, "artboards": self.artboards_json()}))
             }
             "editor.list" => Ok(self.artboards_json()),
+            "editor.close" => {
+                let mut gone = board_picks(c.need("artboards")?, self.studio.boards.len())?;
+                gone.sort_unstable();
+                gone.dedup();
+                for &i in gone.iter().rev() {
+                    self.studio.remove(i);
+                }
+                Ok(json!({"closed": gone, "artboards": self.artboards_json()}))
+            }
             "editor.select" => {
                 let n = self.studio.boards.len();
-                let pick = c.need("artboards")?.to_lowercase();
-                let want: Vec<usize> = match pick.as_str() {
-                    "all" => (0..n).collect(),
-                    "none" => vec![],
-                    list => list.split(',').map(|x| x.trim().parse::<usize>().ok().filter(|&i| i < n).ok_or(format!("No artboard `{x}` (there are {n}, see editor.list)"))).collect::<Result<_, _>>()?,
-                };
+                let want = board_picks(c.need("artboards")?, n)?;
                 for (k, b) in self.studio.boards.iter_mut().enumerate() {
                     b.sel = want.contains(&k);
                 }
@@ -596,6 +600,15 @@ fn export_names(names: &[&str], fmt: &str) -> Vec<String> {
 
 /// A picture file as itself; any other file or folder (an .exe, a document, a folder from
 /// Explorer's "Edit with Glyph") as the icon Windows shows for it.
+/// `all`, `none` or `0,2` → artboard indexes, each checked against `n`.
+fn board_picks(pick: &str, n: usize) -> Result<Vec<usize>, String> {
+    match pick.trim().to_lowercase().as_str() {
+        "all" => Ok((0..n).collect()),
+        "none" => Ok(vec![]),
+        list => list.split(',').map(|x| x.trim().parse::<usize>().ok().filter(|&i| i < n).ok_or(format!("No artboard `{}` (there are {n}, see editor.list)", x.trim()))).collect(),
+    }
+}
+
 fn load_path(path: &str) -> Result<image::RgbaImage, String> {
     let p = std::path::Path::new(path);
     let (ok, _) = crate::studio::droppable(&[p.to_path_buf()]);
@@ -613,6 +626,15 @@ fn load_path(path: &str) -> Result<image::RgbaImage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artboard_picks() {
+        assert_eq!(board_picks("ALL", 3).unwrap(), vec![0, 1, 2]);
+        assert_eq!(board_picks("none", 3).unwrap(), Vec::<usize>::new());
+        assert_eq!(board_picks("2, 0", 3).unwrap(), vec![2, 0]);
+        assert!(board_picks("3", 3).is_err());
+        assert!(board_picks("x", 3).is_err());
+    }
     use std::path::Path;
 
     #[test]

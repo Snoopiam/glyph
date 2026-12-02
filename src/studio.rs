@@ -1209,10 +1209,10 @@ impl App {
             }
             if focused {
                 let label = format!("W: 256px / H: 256px  ·  {:.0}%", b.prep.scale * 100.0);
-                let g = painter.layout_no_wrap(label, theme::bf(11.0), Color32::WHITE);
+                let g = painter.layout_no_wrap(label, theme::bf(11.0), p.on_accent);
                 let chip = Rect::from_center_size(r.center_bottom() + vec2(0.0, 16.0), g.size() + vec2(14.0, 6.0));
                 painter.rect_filled(chip, CornerRadius::same(5), p.accent);
-                painter.galley(chip.min + vec2(7.0, 3.0), g, Color32::WHITE);
+                painter.galley(chip.min + vec2(7.0, 3.0), g, p.on_accent);
             }
             // live 64 / 16 previews at real on-screen size; zoomed far out they'd run into the next
             // artboard's (labels merging into "1664px"), so they hide below ~130px artboards
@@ -1252,10 +1252,10 @@ impl App {
         // drag from the Assets tree
         if resp.dnd_hover_payload::<AssetRef>().is_some() {
             painter.rect_stroke(rect.shrink(1.0), p.r(), Stroke::new(2.0_f32, p.accent), StrokeKind::Inside);
-            let g = painter.layout_no_wrap(format!("{}  Drop to add an artboard", ph::PLUS_CIRCLE), theme::bf(13.0), Color32::WHITE);
+            let g = painter.layout_no_wrap(format!("{}  Drop to add an artboard", ph::PLUS_CIRCLE), theme::bf(13.0), p.on_accent);
             let chip = Rect::from_center_size(rect.center_bottom() - vec2(0.0, 70.0), g.size() + vec2(20.0, 10.0));
             painter.rect_filled(chip, CornerRadius::same(8), p.accent);
-            painter.galley(chip.min + vec2(10.0, 5.0), g, Color32::WHITE);
+            painter.galley(chip.min + vec2(10.0, 5.0), g, p.on_accent);
         }
         if let Some(a) = resp.dnd_release_payload::<AssetRef>() {
             acts.push(CanvasAct::Add((*a).clone()));
@@ -1475,7 +1475,7 @@ impl App {
                         });
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
                         ui.painter().rect_filled(r, p.rs(), if resp.hovered() { theme::lerp(p.accent, Color32::WHITE, 0.12) } else { p.accent });
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}  Open Settings → AI Engines", ph::GEAR_SIX), theme::bf(12.5), Color32::WHITE);
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}  Open Settings → AI Engines", ph::GEAR_SIX), theme::bf(12.5), p.on_accent);
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             open_ai_settings = true;
                         }
@@ -1534,9 +1534,9 @@ impl App {
                 let fill = if ready && resp.hovered() { theme::lerp(p.accent, Color32::WHITE, 0.12) } else { p.accent };
                 ui.painter().rect_filled(r, p.rs(), if ready || busy { fill } else { p.card_hi });
                 if busy {
-                    ui.put(Rect::from_center_size(r.left_center() + vec2(24.0, 0.0), vec2(16.0, 16.0)), egui::Spinner::new().size(16.0).color(Color32::WHITE));
+                    ui.put(Rect::from_center_size(r.left_center() + vec2(24.0, 0.0), vec2(16.0, 16.0)), egui::Spinner::new().size(16.0).color(p.on_accent));
                 }
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}  {label}", ph::SPARKLE), theme::bf(14.0), if ready || busy { Color32::WHITE } else { p.faint });
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}  {label}", ph::SPARKLE), theme::bf(14.0), if ready || busy { p.on_accent } else { p.faint });
                 gen |= theme::code_hint(resp, &format!("editor.stylize style={}", crate::actions::style_code(st.style))).clicked() && ready;
                 if st.cur().is_some_and(|b| b.after.is_some() && b.gen_prep.as_ref() != Some(&b.prep)) {
                     ui.label(txt(format!("{}  Adjusted since the last Generate", ph::INFO), 12.0, p.warn));

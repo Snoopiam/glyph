@@ -273,7 +273,7 @@ impl App {
         let sub = format!("{}{}", if custom { "Custom icon" } else { "Windows default" }, if it.admin { "  ·  needs admin" } else { "" });
         let id_arg = crate::actions::Cmd { code: String::new(), args: [("id".to_string(), it.id.clone())].into() }.text();
         let codes = [format!("icon.apply{id_arg}"), format!("icon.restore{id_arg}"), format!("editor.load{id_arg}")];
-        let btns = [(ph::CHECK, "Apply Icon", true), (ph::ARROW_COUNTER_CLOCKWISE, "Restore", custom), (ph::MAGIC_WAND, "Open in Editor", true)];
+        let btns = [apply_btn(self.ql.style.is_some(), self.ql.styled().is_some()), (ph::ARROW_COUNTER_CLOCKWISE, "Restore", custom), (ph::MAGIC_WAND, "Open in Editor", true)];
         match self.ql_body(ui, &it.name, &sub, true, btns, &codes) {
             Some(0) => match self.ql.styled().cloned() {
                 Some(img) => {
@@ -489,9 +489,25 @@ fn wide_button(ui: &mut Ui, w: f32, primary: bool, (icon, label, enabled): (&str
     theme::code_hint(resp, code).clicked() && enabled
 }
 
+/// QuickLook's first button: with no Quick Style picked it opens the icon chooser instead of
+/// applying; with a style still rendering it waits (disabled).
+fn apply_btn(style: bool, ready: bool) -> (&'static str, &'static str, bool) {
+    match (style, ready) {
+        (false, _) => (ph::FOLDER_OPEN, "Choose Icon…", true),
+        (true, ready) => (ph::CHECK, "Apply Icon", ready),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_button_needs_a_rendered_style() {
+        assert_eq!(apply_btn(false, false).1, "Choose Icon…");
+        assert_eq!(apply_btn(true, false), (ph::CHECK, "Apply Icon", false));
+        assert_eq!(apply_btn(true, true), (ph::CHECK, "Apply Icon", true));
+    }
 
     fn lum(img: &RgbaImage) -> f32 {
         img.pixels().map(|p| (p.0[0] as f32 + p.0[1] as f32 + p.0[2] as f32) / 3.0).sum::<f32>() / (img.width() * img.height()) as f32

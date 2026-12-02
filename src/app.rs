@@ -23,6 +23,55 @@ pub enum Page {
     Settings,
 }
 
+impl Page {
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::Overview => "Overview",
+            Page::FileTypes => "File Types",
+            Page::Windows => "Windows",
+            Page::Apps => "Apps",
+            Page::IconEditor => "Icon Editor",
+            Page::LiveFolders => "Live Folders",
+            Page::Profiles => "Profiles",
+            Page::Settings => "Settings",
+        }
+    }
+}
+
+/// Pages visited, for the titlebar's Back chevron. Page changes anywhere (sidebar, actions,
+/// breadcrumbs) are picked up once per frame by `track`, so no setter has to remember it.
+#[derive(Default)]
+pub struct History {
+    stack: Vec<Page>,
+    last: Option<Page>,
+}
+
+impl History {
+    const MAX: usize = 20;
+    pub fn track(&mut self, now: Page) {
+        match self.last {
+            Some(l) if l != now => {
+                self.stack.push(l);
+                if self.stack.len() > Self::MAX {
+                    self.stack.remove(0);
+                }
+            }
+            _ => {}
+        }
+        self.last = Some(now);
+    }
+    /// Where Back goes from `now` (Overview when there's no history), without recording the jump.
+    pub fn peek(&self, now: Page) -> Page {
+        self.stack.iter().rev().copied().find(|&p| p != now).unwrap_or(Page::Overview)
+    }
+    pub fn back(&mut self, now: Page) -> Page {
+        let to = self.peek(now);
+        while self.stack.pop().is_some_and(|p| p != to) {}
+        self.last = Some(to);
+        to
+    }
+}
+
 // Live Folders is a Targets page in the sidebar, not a Settings tab
 pub const SET_TABS: [&str; 7] = ["Preferences", "Personalize", "Icon Guard", "Troubleshoot", "Backup", "AI Engines", "About"];
 /// Settings tab index of AI Engines (the editor's missing-key prompt jumps here).
@@ -285,6 +334,7 @@ pub struct App {
     jobs: Option<(Sender<Job>, Receiver<JobDone>)>,
     guard_running: bool,
     live_running: bool,
+    history: History,
 }
 
 impl App {
@@ -381,6 +431,7 @@ impl App {
             jobs: None,
             guard_running: false,
             live_running: false,
+            history: History::default(),
         }
         .start_on(std::env::args().skip_while(|a| a != "--page").nth(1));
         if app.catalog_rx.is_none() {
@@ -894,15 +945,19 @@ impl App {
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     ui.horizontal(|ui| {
                         if !collapsed {
-                            ui.label(txt(ph::QUESTION, 19.0, p.sub));
-                            if ui.add(egui::Label::new(txt("Help", 15.0, p.text)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            // icon and word are one target
+                            let help = ui.horizontal(|ui| {
+                                ui.label(txt(ph::QUESTION, 19.0, p.sub));
+                                ui.label(txt("Help", 15.0, p.text));
+                            });
+                            if ui.interact(help.response.rect, Id::new("help"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 self.page = Page::Settings;
                                 self.set_tab = SET_TABS.len() - 1; // About
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let ic = if collapsed { ph::SIDEBAR } else { ph::SIDEBAR_SIMPLE };
-                            if theme::button(ui, Kind::Ghost, ic, "").on_hover_text("Collapse sidebar").clicked() {
+                            if theme::button(ui, Kind::Ghost, ic, "").on_hover_text(if collapsed { "Expand sidebar" } else { "Collapse sidebar" }).clicked() {
                                 self.store.settings.sidebar_collapsed = !collapsed;
                                 self.store.save();
                             }
@@ -910,7 +965,8 @@ impl App {
                     });
                     ui.add_space(8.0);
                     if !collapsed {
-                        let mut t = if self.store.settings.theme == 0 { 0 } else { 1 };
+                        // System (2) shows the mode it resolved to, so a click flips away from that
+                        let mut t = usize::from(p.dark);
                         ui.scope(|ui| {
                             if theme::segmented(ui, &mut t, &[(ph::SUN, "Light"), (ph::MOON, "Dark")]) {
                                 self.store.settings.theme = t;
@@ -930,21 +986,20 @@ impl App {
             if bg.drag_started() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
-            if bg.double_clicked() {
-                let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
-            }
+            let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            // x-range between the path/view switcher and the right-hand group: the only "empty" titlebar
+            let mut gap = (f32::INFINITY, f32::NEG_INFINITY);
             ui.horizontal_centered(|ui| {
                 // path bar: ‹  Glyph › Apps › Chrome
                 // back chevron only when there's somewhere to go back to
-                if self.page != Page::Overview {
+                if self.history.peek(self.page) != self.page {
                     let (back, back_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                     if back_resp.hovered() {
                         ui.painter().rect_filled(back, p.rs(), p.card_hi);
                     }
                     ui.painter().text(back.center(), Align2::CENTER_CENTER, ph::CARET_LEFT, f(16.0), p.text);
-                    if back_resp.on_hover_text("Back to Overview").clicked() {
-                        self.page = Page::Overview;
+                    if back_resp.on_hover_text(format!("Back to {}", self.history.peek(self.page).label())).clicked() {
+                        self.page = self.history.back(self.page);
                     }
                 }
                 ui.add_space(4.0);
@@ -1007,23 +1062,38 @@ impl App {
                         self.store.save();
                     }
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                gap.0 = ui.cursor().min.x;
+                let right = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let mut controls = Rect::NOTHING;
                     for (icon, cmd) in [(ph::X, 2), (ph::SQUARE, 1), (ph::MINUS, 0)] {
                         let (r, resp) = ui.allocate_exact_size(vec2(50.0, 62.0), Sense::click());
                         controls = controls.union(r);
+                        let under = match (resp.hovered(), cmd) {
+                            (true, 2) => Color32::from_rgb(196, 43, 28),
+                            (true, _) => p.card,
+                            _ => p.bg,
+                        };
                         if resp.hovered() {
-                            ui.painter().rect_filled(r, CornerRadius::ZERO, if cmd == 2 { Color32::from_rgb(196, 43, 28) } else { p.card });
+                            ui.painter().rect_filled(r, CornerRadius::ZERO, under);
                         }
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, f(15.0), p.text);
+                        // white × on the red hover in both themes
+                        let ink = if cmd == 2 && resp.hovered() { Color32::WHITE } else { p.text };
+                        if cmd == 1 && maxed {
+                            // Restore: two overlapping squares, the front one masking the back
+                            let front = Rect::from_center_size(r.center() + vec2(-1.5, 1.5), vec2(9.0, 9.0));
+                            let s = Stroke::new(1.2_f32, ink);
+                            ui.painter().rect_stroke(front.translate(vec2(3.0, -3.0)), CornerRadius::same(1), s, StrokeKind::Inside);
+                            ui.painter().rect_filled(front, CornerRadius::same(1), under);
+                            ui.painter().rect_stroke(front, CornerRadius::same(1), s, StrokeKind::Inside);
+                        } else {
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, f(15.0), ink);
+                        }
+                        let resp = if cmd == 1 { resp.on_hover_text(if maxed { "Restore" } else { "Maximize" }) } else { resp };
                         if resp.clicked() {
                             match cmd {
                                 0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
-                                1 => {
-                                    let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
-                                }
+                                1 => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed)),
                                 _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                             }
                         }
@@ -1049,7 +1119,12 @@ impl App {
                     ui.add_space(14.0);
                     self.search_box(ui);
                 });
+                gap.1 = right.response.rect.left();
             });
+            let on_gap = ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pt| pt.x > gap.0 && pt.x < gap.1);
+            if bg.double_clicked() && on_gap {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
+            }
         });
     }
 
@@ -1639,6 +1714,8 @@ impl App {
             *t += dt;
             let life = *t;
             let (msg, err) = (msg.clone(), *err);
+            let admin = err && winsys::needs_admin(&msg);
+            let mut dismiss = false;
             // above the pending-changes bar when it shows: on a narrow window they'd overlap
             let lift = if self.pending.is_empty() { -24.0 } else { -88.0 };
             egui::Area::new(Id::new("toast")).order(egui::Order::Tooltip).anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, lift)).show(ctx, |ui| {
@@ -1648,25 +1725,21 @@ impl App {
                         ui.label(txt(if err { ph::WARNING_CIRCLE } else { ph::CHECK_CIRCLE }, 18.0, if err { p.danger } else { p.ok }));
                         ui.label(txt(&msg, 14.0, p.text));
                     });
-                    if err && winsys::needs_admin(&msg) {
+                    if admin {
                         ui.add_space(8.0);
-                        admin_button(ui);
+                        ui.horizontal(|ui| {
+                            admin_button(ui);
+                            dismiss = theme::button(ui, Kind::Ghost, "", "Not now").clicked();
+                        });
                     }
                 });
             });
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            // admin prompts stay until acted on or replaced
-            if life
-                > if err {
-                    if winsys::needs_admin(&msg) {
-                        20.0
-                    } else {
-                        7.0
-                    }
-                } else {
-                    3.5
-                }
-            {
+            // admin prompts stay until acted on, dismissed or replaced; the rest time out
+            if let Some(ttl) = toast_ttl(err, admin) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                dismiss |= life > ttl;
+            }
+            if dismiss {
                 self.toast = None;
             }
         }
@@ -1837,6 +1910,15 @@ pub fn logo(ui: &mut Ui, size: f32) {
     }
 }
 
+/// Seconds a toast stays up; None = until dismissed (admin prompts need an answer).
+fn toast_ttl(err: bool, admin: bool) -> Option<f64> {
+    match (err, admin) {
+        (_, true) => None,
+        (true, false) => Some(7.0),
+        _ => Some(3.5),
+    }
+}
+
 /// Inline "Restart as Administrator" (UAC). Closes this window only if the elevated copy started.
 pub fn admin_button(ui: &mut Ui) {
     if theme::button(ui, Kind::Primary, ph::SHIELD_CHECK, "Restart as Administrator").clicked() && winsys::restart_as_admin() {
@@ -1872,6 +1954,7 @@ impl eframe::App for App {
             }
             return;
         }
+        self.history.track(self.page);
         self.sidebar(ctx);
         self.topbar(ctx);
         if matches!(self.page, Page::FileTypes | Page::Windows | Page::Apps | Page::LiveFolders | Page::Profiles) {
@@ -1884,6 +1967,9 @@ impl eframe::App for App {
         self.studio_apply_modal(ctx);
         self.pump_bridge(ctx);
         self.confirm_ui(ctx);
+        if let Some(what) = ctx.data_mut(|d| d.remove_temp::<&'static str>(Id::new(theme::COPIED))) {
+            self.toast(format!("Copied {what}"), false);
+        }
         self.overlays(ctx);
         // last: the UI above has claimed its clicks (window buttons) before an edge press starts a resize
         self.resize_edges(ctx);
@@ -1893,6 +1979,32 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_walks_the_page_history() {
+        let mut h = History::default();
+        assert_eq!(h.peek(Page::Overview), Page::Overview, "nothing visited: Back goes home");
+        for pg in [Page::Overview, Page::Apps, Page::Apps, Page::Settings, Page::Windows] {
+            h.track(pg);
+        }
+        assert_eq!(h.back(Page::Windows), Page::Settings);
+        h.track(Page::Settings); // the next frame sees the page Back set: not recorded again
+        assert_eq!(h.back(Page::Settings), Page::Apps);
+        assert_eq!(h.back(Page::Apps), Page::Overview);
+        assert_eq!(h.back(Page::Overview), Page::Overview);
+        for _ in 0..50 {
+            h.track(Page::Apps);
+            h.track(Page::Windows);
+        }
+        assert!(h.stack.len() <= History::MAX);
+    }
+
+    #[test]
+    fn admin_toasts_never_time_out() {
+        assert_eq!(toast_ttl(true, true), None);
+        assert_eq!(toast_ttl(true, false), Some(7.0));
+        assert_eq!(toast_ttl(false, false), Some(3.5));
+    }
 
     #[test]
     fn big_icon_files_page_through_the_picker() {

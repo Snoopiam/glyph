@@ -232,8 +232,17 @@ impl App {
                     let ir = Rect::from_min_size(r.min + vec2(16.0, 21.0), vec2(42.0, 42.0));
                     c_painter.rect_filled(ir, CornerRadius::same(11), p.accent_soft);
                     c_painter.text(ir.center(), Align2::CENTER_CENTER, *icon, f(21.0), p.accent);
-                    c_painter.text(pos2(r.left() + 72.0, r.top() + 32.0), Align2::LEFT_CENTER, elide(title, ((r.width() - 96.0) / 7.6).max(5.0) as usize), theme::bf(15.0), p.text);
-                    c_painter.text(pos2(r.left() + 72.0, r.top() + 54.0), Align2::LEFT_CENTER, elide(sub, ((r.width() - 90.0) / 6.6).max(8.0) as usize), f(12.5), p.sub);
+                    let (t, sb) = (elide(title, ((r.width() - 96.0) / 7.6).max(5.0) as usize), elide(sub, ((r.width() - 90.0) / 6.6).max(8.0) as usize));
+                    let resp = if t != *title || sb != *sub {
+                        resp.on_hover_text(format!(
+                            "{title}
+{sub}"
+                        ))
+                    } else {
+                        resp
+                    };
+                    c_painter.text(pos2(r.left() + 72.0, r.top() + 32.0), Align2::LEFT_CENTER, t, theme::bf(15.0), p.text);
+                    c_painter.text(pos2(r.left() + 72.0, r.top() + 54.0), Align2::LEFT_CENTER, sb, f(12.5), p.sub);
                     c_painter.text(r.right_top() + vec2(-18.0, 18.0), Align2::CENTER_CENTER, ph::ARROW_UP_RIGHT, f(14.0), if hov { p.accent } else { p.faint });
                     if theme::code_hint(resp.on_hover_cursor(egui::CursorIcon::PointingHand), code).clicked() {
                         go = Some(*code);
@@ -646,7 +655,10 @@ impl App {
                     ui.painter().image(t, Rect::from_center_size(pos2(inner.left() + 12.0 + s / 2.0, inner.center().y), vec2(s, s)), UV, Color32::WHITE);
                 }
                 let name_w = if compact { inner.width() - 150.0 } else { inner.width() * 0.5 - 60.0 };
-                ui.painter().text(pos2(inner.left() + s + 24.0, inner.center().y), Align2::LEFT_CENTER, elide(&it.name, (name_w / 7.4).max(8.0) as usize), if on { theme::bf(13.5) } else { f(13.5) }, p.text);
+                let shown = elide(&it.name, (name_w / 7.4).max(8.0) as usize);
+                // cut names show in full on hover
+                let resp = if shown != it.name { resp.on_hover_text(&it.name) } else { resp };
+                ui.painter().text(pos2(inner.left() + s + 24.0, inner.center().y), Align2::LEFT_CENTER, shown, if on { theme::bf(13.5) } else { f(13.5) }, p.text);
                 if !compact {
                     ui.painter().text(pos2(inner.left() + inner.width() * 0.5, inner.center().y), Align2::LEFT_CENTER, cats.get(it.cat).copied().unwrap_or(""), f(13.0), p.sub);
                     if it.admin {

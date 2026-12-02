@@ -87,6 +87,7 @@ pub const ACTIONS: &[Def] = &[
         args: &[("artboards", "all, none, or indexes like 0,2", true, Kind::Text), ("focus", "Index to focus", false, Kind::Num(0.0, 23.0))],
         mutating: false,
     },
+    Def { code: "editor.close", title: "Close artboards in the Icon Editor (the targets' icons are not touched)", args: &[("artboards", "all, or indexes like 0,2", true, Kind::Text)], mutating: false },
     Def {
         code: "editor.adjust",
         title: "Change adjustments on artboards",
