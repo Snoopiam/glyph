@@ -147,12 +147,12 @@ to the bottom; `--minimized` starts minimized.
 
 ## Releases
 
-Pushing a tag like `v0.1.1` runs [`.github/workflows/release.yml`](.github/workflows/release.yml): it
-tests and builds both programs for Windows x64, packs `Glyph-v0.1.1-win64-portable.zip`, compiles the
-Inno Setup installer [`installer/glyph.iss`](installer/glyph.iss) into `Glyph-v0.1.1-win64-setup.exe`,
+Pushing a tag like `v0.1.2` runs [`.github/workflows/release.yml`](.github/workflows/release.yml): it
+tests and builds both programs for Windows x64, packs `Glyph-v0.1.2-win64-portable.zip`, compiles the
+Inno Setup installer [`installer/glyph.iss`](installer/glyph.iss) into `Glyph-v0.1.2-win64-setup.exe`,
 writes `.sha256` checksums and publishes a GitHub release. Running the workflow by hand builds the
 same files as artifacts without publishing. Locally: `glyph.exe --export-icon dist\glyph.ico`, then
-`iscc /DAppVersion=0.1.1 installer\glyph.iss`.
+`iscc /DAppVersion=0.1.2 installer\glyph.iss`.
 
 ## Author
 
