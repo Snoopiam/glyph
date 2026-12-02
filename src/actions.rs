@@ -28,6 +28,9 @@ impl App {
                 self.ext.push_back(r);
             }
         }
+        if self.catalog_loading() {
+            return; // target ids can't be checked yet; the catalog thread repaints when it lands
+        }
         while let Some(front) = self.ext.front() {
             if front.cmd.needs_confirm() && !self.store.settings.ai_autoapprove {
                 break;

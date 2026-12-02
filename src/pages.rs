@@ -408,6 +408,15 @@ impl App {
 
     fn items_page(&mut self, ui: &mut Ui, which: usize) {
         let p = p();
+        if self.catalog_loading() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Spinner::new().size(28.0).color(p.accent));
+                ui.add_space(8.0);
+                ui.label(txt("Finding the icons on this PC…", 14.0, p.sub));
+            });
+            return;
+        }
         let cats: &[&str] = match which {
             0 => &FT_CATS,
             1 => &WIN_CATS,

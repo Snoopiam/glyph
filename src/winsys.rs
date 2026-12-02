@@ -111,7 +111,12 @@ pub fn load_icon_large(src: &Src) -> Option<Rgba> {
     }
 }
 
+/// One extraction at a time: concurrent SHGetFileInfo / system image list lookups for the same
+/// type from the icon loader and QuickLook threads can come back empty (a grey tile).
+static SHELL_ICONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn load_icon_sized(src: &Src, jumbo: bool) -> Option<Rgba> {
+    let _one = SHELL_ICONS.lock().unwrap_or_else(|e| e.into_inner());
     let size = if jumbo { 256 } else { 48 };
     unsafe {
         let idx = match src {
