@@ -57,29 +57,13 @@ struct Shape {
 fn shape(b: FolderBase) -> Shape {
     match b {
         // rounded, soft-shadowed Fluent folder
-        FolderBase::Win11 => Shape {
-            back: (0.06, 0.14, 0.94, 0.86),
-            tab: (0.06, 0.10, 0.44, 0.30),
-            paper: (0.13, 0.22, 0.87, 0.70),
-            front: (0.06, 0.34, 0.94, 0.88),
-            r: 0.06,
-            tab_r: 0.04,
-            light: (1.04, 0.1),
-            flap_shadow: 0.18,
-            lip: 0.0,
-        },
+        FolderBase::Win11 => {
+            Shape { back: (0.06, 0.14, 0.94, 0.86), tab: (0.06, 0.10, 0.44, 0.30), paper: (0.13, 0.22, 0.87, 0.70), front: (0.06, 0.34, 0.94, 0.88), r: 0.06, tab_r: 0.04, light: (1.04, 0.1), flap_shadow: 0.18, lip: 0.0 }
+        }
         // flat, square-cornered folder with a low tab and a tall flap
-        FolderBase::Win10 => Shape {
-            back: (0.04, 0.16, 0.96, 0.86),
-            tab: (0.04, 0.11, 0.38, 0.24),
-            paper: (0.10, 0.20, 0.90, 0.62),
-            front: (0.04, 0.29, 0.96, 0.86),
-            r: 0.012,
-            tab_r: 0.01,
-            light: (1.0, 0.0),
-            flap_shadow: 0.08,
-            lip: 0.0,
-        },
+        FolderBase::Win10 => {
+            Shape { back: (0.04, 0.16, 0.96, 0.86), tab: (0.04, 0.11, 0.38, 0.24), paper: (0.10, 0.20, 0.90, 0.62), front: (0.04, 0.29, 0.96, 0.86), r: 0.012, tab_r: 0.01, light: (1.0, 0.0), flap_shadow: 0.08, lip: 0.0 }
+        }
         // generous radius, short wide flap with a bright engraved lip
         FolderBase::MacOS => Shape {
             back: (0.05, 0.19, 0.95, 0.84),

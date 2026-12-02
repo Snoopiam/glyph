@@ -58,7 +58,13 @@ impl App {
                     ph::SHIELD_CHECK,
                     "Icon Guard",
                     if self.store.settings.guard { custom.to_string() } else { "Off".into() },
-                    if !self.store.settings.guard { "Not watching".into() } else if self.guard_issues.is_empty() { "Watched · all good".into() } else { format!("{} need attention", self.guard_issues.len()) },
+                    if !self.store.settings.guard {
+                        "Not watching".into()
+                    } else if self.guard_issues.is_empty() {
+                        "Watched · all good".into()
+                    } else {
+                        format!("{} need attention", self.guard_issues.len())
+                    },
                     "nav.settings tab=guard",
                 ),
             ];
@@ -402,9 +408,13 @@ impl App {
         // own row and the tabs take the full width below, instead of a sliver that clips "Taskbar"
         let stacked = view != 1 && ui.available_width() < right_w + 300.0;
         let tab_strip = |ui: &mut Ui, tab: &mut usize| {
-            egui::ScrollArea::horizontal().id_salt(("cat_tabs", which)).max_width((ui.available_width() - if stacked { 0.0 } else { right_w }).max(80.0)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
-                theme::tabs(ui, tab, &labels, &[]);
-            });
+            egui::ScrollArea::horizontal()
+                .id_salt(("cat_tabs", which))
+                .max_width((ui.available_width() - if stacked { 0.0 } else { right_w }).max(80.0))
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
+                    theme::tabs(ui, tab, &labels, &[]);
+                });
         };
         let mut tab = self.tabs[which];
         ui.horizontal(|ui| {
@@ -746,11 +756,7 @@ impl App {
         let ok = if exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
             std::fs::copy(&exe, &dst).is_ok()
         } else {
-            let ps = format!(
-                "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Save()",
-                dst.display().to_string().replace('\'', "''"),
-                exe.display().to_string().replace('\'', "''")
-            );
+            let ps = format!("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Save()", dst.display().to_string().replace('\'', "''"), exe.display().to_string().replace('\'', "''"));
             std::process::Command::new("powershell").args(["-NoProfile", "-Command", &ps]).status().is_ok_and(|s| s.success())
         };
         if ok {

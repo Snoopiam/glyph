@@ -2,10 +2,10 @@
 //! the secret token from %APPDATA%\Glyph\bridge.json (readable only by this Windows user) and
 //! are handed to the UI thread, which runs them through [`App::run`](crate::app::App) — with the
 //! Allow/Deny prompt for anything that changes Windows. Clients live in mcp.rs.
+pub use crate::mcp::{call, mcp_config, mcp_main, PORT};
 use crate::registry::Cmd;
 use crate::state;
 use eframe::egui;
-pub use crate::mcp::{call, mcp_config, mcp_main, PORT};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};

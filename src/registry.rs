@@ -36,7 +36,12 @@ const TABS: &[&str] = &["preferences", "personalize", "guard", "live", "troubles
 
 pub const ACTIONS: &[Def] = &[
     // navigation
-    Def { code: "nav.open", title: "Open a view, optionally with a target selected in QuickLook", args: &[("view", "Which view", true, Kind::Choice(VIEWS)), ("item", "Target id to select (windows, apps, files views)", false, Kind::Text), ("tab", "Settings tab", false, Kind::Choice(TABS))], mutating: false },
+    Def {
+        code: "nav.open",
+        title: "Open a view, optionally with a target selected in QuickLook",
+        args: &[("view", "Which view", true, Kind::Choice(VIEWS)), ("item", "Target id to select (windows, apps, files views)", false, Kind::Text), ("tab", "Settings tab", false, Kind::Choice(TABS))],
+        mutating: false,
+    },
     Def { code: "nav.overview", title: "Go to Overview", args: &[], mutating: false },
     Def { code: "nav.files", title: "Go to File Types", args: &[], mutating: false },
     Def { code: "nav.windows", title: "Go to Windows icons", args: &[], mutating: false },
@@ -52,7 +57,12 @@ pub const ACTIONS: &[Def] = &[
     Def {
         code: "targets.list",
         title: "List icons you can change (file types, Windows icons, apps)",
-        args: &[("kind", "Which list (default all)", false, Kind::Choice(&["files", "windows", "apps", "all"])), ("query", "Filter by name", false, Kind::Text), ("custom", "Only customized ones", false, Kind::Bool), ("limit", "Max results (default 50)", false, Kind::Num(1.0, 500.0))],
+        args: &[
+            ("kind", "Which list (default all)", false, Kind::Choice(&["files", "windows", "apps", "all"])),
+            ("query", "Filter by name", false, Kind::Text),
+            ("custom", "Only customized ones", false, Kind::Bool),
+            ("limit", "Max results (default 50)", false, Kind::Num(1.0, 500.0)),
+        ],
         mutating: false,
     },
     Def { code: "icons.custom", title: "List icons that are currently customized", args: &[], mutating: false },
@@ -344,9 +354,7 @@ fn decode(s: &str) -> String {
 }
 
 fn encode(s: &str) -> String {
-    s.bytes()
-        .map(|c| if c.is_ascii_alphanumeric() || b"-_.~:".contains(&c) { (c as char).to_string() } else { format!("%{c:02X}") })
-        .collect()
+    s.bytes().map(|c| if c.is_ascii_alphanumeric() || b"-_.~:".contains(&c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect()
 }
 
 pub fn base64(data: &[u8]) -> String {

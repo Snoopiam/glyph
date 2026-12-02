@@ -5,10 +5,7 @@ use crate::folderart;
 use crate::state::{self, Change, Store};
 use crate::theme::{self, btxt, f, p, txt, Kind};
 use crate::winsys::{self, Rgba, Src, Target};
-use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, Id, Key, Layout, Margin, Rect, Sense,
-    Stroke, StrokeKind, TextureHandle, Ui,
-};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, Id, Key, Layout, Margin, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui};
 use egui_phosphor::regular as ph;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -293,7 +290,12 @@ impl App {
                 }
                 if let Some(e) = std::env::args().skip_while(|a| a != "--engine").nth(1) {
                     // check pictures only (screenshot mode runs on a fresh default store)
-                    let e = match e.as_str() { "openai" => crate::ai::Engine::OpenAI, "fal" => crate::ai::Engine::Fal, "comfy" => crate::ai::Engine::Comfy, _ => crate::ai::Engine::Local };
+                    let e = match e.as_str() {
+                        "openai" => crate::ai::Engine::OpenAI,
+                        "fal" => crate::ai::Engine::Fal,
+                        "comfy" => crate::ai::Engine::Comfy,
+                        _ => crate::ai::Engine::Local,
+                    };
                     self.store.settings.ai_engine = e;
                 }
                 self.studio.auto_generate = true;
@@ -776,141 +778,142 @@ impl App {
 
     fn topbar(&mut self, ctx: &egui::Context) {
         let p = p();
-        egui::TopBottomPanel::top("top")
-            .exact_height(62.0)
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 18, right: 0, top: 0, bottom: 0 }).stroke(Stroke::new(1.0_f32, p.line)))
-            .show(ctx, |ui| {
-                let full = ui.max_rect();
-                let bg = ui.interact(full, Id::new("top_drag"), Sense::click_and_drag());
-                if bg.drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        egui::TopBottomPanel::top("top").exact_height(62.0).frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 18, right: 0, top: 0, bottom: 0 }).stroke(Stroke::new(1.0_f32, p.line))).show(ctx, |ui| {
+            let full = ui.max_rect();
+            let bg = ui.interact(full, Id::new("top_drag"), Sense::click_and_drag());
+            if bg.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if bg.double_clicked() {
+                let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
+            }
+            ui.horizontal_centered(|ui| {
+                // path bar: ‹  Glyph › Apps › Chrome
+                // back chevron only when there's somewhere to go back to
+                if self.page != Page::Overview {
+                    let (back, back_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                    if back_resp.hovered() {
+                        ui.painter().rect_filled(back, p.rs(), p.card_hi);
+                    }
+                    ui.painter().text(back.center(), Align2::CENTER_CENTER, ph::CARET_LEFT, f(16.0), p.text);
+                    if back_resp.on_hover_text("Back to Overview").clicked() {
+                        self.page = Page::Overview;
+                    }
                 }
-                if bg.double_clicked() {
-                    let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
+                ui.add_space(4.0);
+                let (page_name, which) = match self.page {
+                    Page::Overview => (None, None),
+                    Page::FileTypes => (Some("File Types"), Some(0)),
+                    Page::Windows => (Some("Windows"), Some(1)),
+                    Page::Apps => (Some("Apps"), Some(2)),
+                    Page::LiveFolders => (Some("Live Folders"), None),
+                    Page::Profiles => (Some("Profiles"), None),
+                    Page::IconEditor => (Some("Icon Editor"), None),
+                    Page::Settings => (Some(SET_TABS[self.set_tab.min(SET_TABS.len() - 1)]), None),
+                };
+                let leaf = match (which, self.page) {
+                    (Some(w), _) => self.sel[w].as_ref().and_then(|id| self.find(id)).map(|it| it.name.clone()),
+                    (_, Page::Profiles) => self.sel_profile.and_then(|i| self.store.profiles.get(i)).map(|pr| pr.name.clone()),
+                    _ => None,
+                };
+                // Overview is the root; sub-pages read  ‹ Overview › Apps › Chrome
+                let mut parts: Vec<String> = vec!["Overview".into()];
+                if self.page == Page::Settings {
+                    parts.push("Settings".into());
                 }
-                ui.horizontal_centered(|ui| {
-                    // path bar: ‹  Glyph › Apps › Chrome
-                    // back chevron only when there's somewhere to go back to
-                    if self.page != Page::Overview {
-                        let (back, back_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                        if back_resp.hovered() {
-                            ui.painter().rect_filled(back, p.rs(), p.card_hi);
-                        }
-                        ui.painter().text(back.center(), Align2::CENTER_CENTER, ph::CARET_LEFT, f(16.0), p.text);
-                        if back_resp.on_hover_text("Back to Overview").clicked() {
-                            self.page = Page::Overview;
-                        }
-                    }
-                    ui.add_space(4.0);
-                    let (page_name, which) = match self.page {
-                        Page::Overview => (None, None),
-                        Page::FileTypes => (Some("File Types"), Some(0)),
-                        Page::Windows => (Some("Windows"), Some(1)),
-                        Page::Apps => (Some("Apps"), Some(2)),
-                        Page::LiveFolders => (Some("Live Folders"), None),
-                        Page::Profiles => (Some("Profiles"), None),
-                        Page::IconEditor => (Some("Icon Editor"), None),
-                        Page::Settings => (Some(SET_TABS[self.set_tab.min(SET_TABS.len() - 1)]), None),
-                    };
-                    let leaf = match (which, self.page) {
-                        (Some(w), _) => self.sel[w].as_ref().and_then(|id| self.find(id)).map(|it| it.name.clone()),
-                        (_, Page::Profiles) => self.sel_profile.and_then(|i| self.store.profiles.get(i)).map(|pr| pr.name.clone()),
-                        _ => None,
-                    };
-                    // Overview is the root; sub-pages read  ‹ Overview › Apps › Chrome
-                    let mut parts: Vec<String> = vec!["Overview".into()];
-                    if self.page == Page::Settings {
-                        parts.push("Settings".into());
-                    }
-                    parts.extend(page_name.map(String::from));
-                    parts.extend(leaf.map(|l| crate::pages::elide(&l, 32)));
-                    // room left of the view switcher and the right group (search, bell, window buttons):
-                    // drop leading crumbs, then shorten the last, so the path never runs under the search box
-                    let search_w = Self::search_width(ui.ctx());
-                    let right_w = 150.0 + 26.0 + 36.0 + 14.0 + search_w + if which.is_some() { 146.0 } else { 0.0 };
-                    let budget = (ui.available_width() - right_w - 16.0).max(60.0);
-                    let est = |ps: &[String]| ps.iter().map(|s| s.chars().count() as f32 * 7.6).sum::<f32>() + ps.len().saturating_sub(1) as f32 * 22.0;
-                    let mut dropped = 0;
-                    while parts.len() > 1 && est(&parts) > budget {
-                        parts.remove(0);
-                        dropped += 1;
-                    }
-                    if est(&parts) > budget {
-                        let last = parts.len() - 1;
-                        let room = ((budget - est(&parts[..last]) - if last > 0 { 22.0 } else { 0.0 }) / 7.6).max(4.0) as usize;
-                        parts[last] = crate::pages::elide(&parts[last], room);
-                    }
+                parts.extend(page_name.map(String::from));
+                parts.extend(leaf.map(|l| crate::pages::elide(&l, 32)));
+                // room left of the view switcher and the right group (search, bell, window buttons):
+                // drop leading crumbs, then shorten the last, so the path never runs under the search box
+                let search_w = Self::search_width(ui.ctx());
+                let right_w = 150.0 + 26.0 + 36.0 + 14.0 + search_w + if which.is_some() { 146.0 } else { 0.0 };
+                let budget = (ui.available_width() - right_w - 16.0).max(60.0);
+                let est = |ps: &[String]| ps.iter().map(|s| s.chars().count() as f32 * 7.6).sum::<f32>() + ps.len().saturating_sub(1) as f32 * 22.0;
+                let mut dropped = 0;
+                while parts.len() > 1 && est(&parts) > budget {
+                    parts.remove(0);
+                    dropped += 1;
+                }
+                if est(&parts) > budget {
                     let last = parts.len() - 1;
-                    for (k, part) in parts.iter().enumerate() {
-                        if k > 0 {
-                            ui.label(txt(ph::CARET_RIGHT, 12.0, p.faint));
-                        }
-                        let resp = ui.add(egui::Label::new(if k == last { btxt(part, 14.0, p.text) } else { txt(part, 14.0, p.sub) }).sense(Sense::click()));
-                        let k = k + dropped; // position in the full path
-                        if resp.clicked() && k == 0 {
-                            self.page = Page::Overview;
-                        } else if resp.clicked() && k == 1 && which.is_some() {
-                            self.sel[which.unwrap()] = None;
-                        }
+                    let room = ((budget - est(&parts[..last]) - if last > 0 { 22.0 } else { 0.0 }) / 7.6).max(4.0) as usize;
+                    parts[last] = crate::pages::elide(&parts[last], room);
+                }
+                let last = parts.len() - 1;
+                for (k, part) in parts.iter().enumerate() {
+                    if k > 0 {
+                        ui.label(txt(ph::CARET_RIGHT, 12.0, p.faint));
                     }
-                    if which.is_some() {
-                        ui.add_space(18.0);
-                        let mut v = self.store.settings.browse.min(2);
-                        if theme::segmented(ui, &mut v, &[(ph::LIST_BULLETS, ""), (ph::COLUMNS, ""), (ph::SQUARES_FOUR, "")]) {
-                            self.store.settings.browse = v;
-                            self.store.save();
-                        }
+                    let resp = ui.add(egui::Label::new(if k == last { btxt(part, 14.0, p.text) } else { txt(part, 14.0, p.sub) }).sense(Sense::click()));
+                    let k = k + dropped; // position in the full path
+                    if resp.clicked() && k == 0 {
+                        self.page = Page::Overview;
+                    } else if resp.clicked() && k == 1 && which.is_some() {
+                        self.sel[which.unwrap()] = None;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        let mut controls = Rect::NOTHING;
-                        for (icon, cmd) in [(ph::X, 2), (ph::SQUARE, 1), (ph::MINUS, 0)] {
-                            let (r, resp) = ui.allocate_exact_size(vec2(50.0, 62.0), Sense::click());
-                            controls = controls.union(r);
-                            if resp.hovered() {
-                                ui.painter().rect_filled(r, CornerRadius::ZERO, if cmd == 2 { Color32::from_rgb(196, 43, 28) } else { p.card });
-                            }
-                            ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, f(15.0), p.text);
-                            if resp.clicked() {
-                                match cmd {
-                                    0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
-                                    1 => {
-                                        let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
-                                    }
-                                    _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                                }
-                            }
-                        }
-                        self.chrome = controls;
-                        ui.add_space(26.0);
-                        // bell
-                        let unread = self.store.activity.iter().filter(|a| a.at > self.store.seen_at).count();
-                        let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
-                        self.bell = r;
+                }
+                if which.is_some() {
+                    ui.add_space(18.0);
+                    let mut v = self.store.settings.browse.min(2);
+                    if theme::segmented(ui, &mut v, &[(ph::LIST_BULLETS, ""), (ph::COLUMNS, ""), (ph::SQUARES_FOUR, "")]) {
+                        self.store.settings.browse = v;
+                        self.store.save();
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let mut controls = Rect::NOTHING;
+                    for (icon, cmd) in [(ph::X, 2), (ph::SQUARE, 1), (ph::MINUS, 0)] {
+                        let (r, resp) = ui.allocate_exact_size(vec2(50.0, 62.0), Sense::click());
+                        controls = controls.union(r);
                         if resp.hovered() {
-                            ui.painter().rect_filled(r, p.rs(), p.card);
+                            ui.painter().rect_filled(r, CornerRadius::ZERO, if cmd == 2 { Color32::from_rgb(196, 43, 28) } else { p.card });
                         }
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, ph::BELL, f(19.0), p.text);
-                        if unread > 0 {
-                            ui.painter().circle_filled(r.center() + vec2(7.0, -8.0), 4.5, p.accent);
-                        }
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, f(15.0), p.text);
                         if resp.clicked() {
-                            self.notif_open = !self.notif_open;
-                            self.store.seen_at = state::now();
-                            self.store.save();
+                            match cmd {
+                                0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                                1 => {
+                                    let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
+                                }
+                                _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                            }
                         }
-                        ui.add_space(14.0);
-                        self.search_box(ui);
-                    });
+                    }
+                    self.chrome = controls;
+                    ui.add_space(26.0);
+                    // bell
+                    let unread = self.store.activity.iter().filter(|a| a.at > self.store.seen_at).count();
+                    let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+                    self.bell = r;
+                    if resp.hovered() {
+                        ui.painter().rect_filled(r, p.rs(), p.card);
+                    }
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, ph::BELL, f(19.0), p.text);
+                    if unread > 0 {
+                        ui.painter().circle_filled(r.center() + vec2(7.0, -8.0), 4.5, p.accent);
+                    }
+                    if resp.clicked() {
+                        self.notif_open = !self.notif_open;
+                        self.store.seen_at = state::now();
+                        self.store.save();
+                    }
+                    ui.add_space(14.0);
+                    self.search_box(ui);
                 });
             });
+        });
     }
 
     /// The search box shrinks on narrow windows so the breadcrumb keeps room.
     fn search_width(ctx: &egui::Context) -> f32 {
-        if ctx.screen_rect().width() < 1100.0 { 200.0 } else { 286.0 }
+        if ctx.screen_rect().width() < 1100.0 {
+            200.0
+        } else {
+            286.0
+        }
     }
 
     fn search_box(&mut self, ui: &mut Ui) {
@@ -1001,53 +1004,59 @@ impl App {
         let pop_w = r.width().max(320.0);
         let pop_x = r.left().min(ui.ctx().screen_rect().right() - pop_w - 12.0);
         let pop = egui::Area::new(Id::new("search_pop")).order(egui::Order::Foreground).fixed_pos(pos2(pop_x, r.bottom() + 6.0)).show(ui.ctx(), |ui| {
-            egui::Frame::new().fill(p.card).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.line)).inner_margin(Margin::same(8)).shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(90) }).show(ui, |ui| {
-                ui.set_width(pop_w - 16.0);
-                if results.is_empty() && acts.is_empty() {
-                    ui.label(txt("Nothing matches.", 13.5, p.sub));
-                }
-                let w = pop_w - 16.0;
-                for (k, (code, title, ready)) in acts.iter().enumerate() {
-                    let resp = ui.horizontal(|ui| {
-                        ui.label(txt(ph::LIGHTNING, 18.0, p.accent));
-                        ui.label(txt(crate::pages::elide(title, chars(w - 26.0 - 96.0)), 14.0, p.text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(txt(crate::pages::elide(code, 14), 11.5, p.faint)));
-                    });
-                    let resp = ui.interact(resp.response.rect, Id::new(("act", code)), Sense::click());
-                    if sel == Some(k) {
-                        ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft.gamma_multiply(0.5));
+            egui::Frame::new()
+                .fill(p.card)
+                .corner_radius(p.r())
+                .stroke(Stroke::new(1.0_f32, p.line))
+                .inner_margin(Margin::same(8))
+                .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(90) })
+                .show(ui, |ui| {
+                    ui.set_width(pop_w - 16.0);
+                    if results.is_empty() && acts.is_empty() {
+                        ui.label(txt("Nothing matches.", 13.5, p.sub));
                     }
-                    if resp.clicked() {
-                        run_act = Some((code.clone(), *ready));
-                    }
-                }
-                if !acts.is_empty() && !results.is_empty() {
-                    ui.separator();
-                }
-                for (k, (id, name, kind)) in results.iter().enumerate() {
-                    let resp = ui.horizontal(|ui| {
-                        let it = self.find(id).cloned();
-                        let tex = it.and_then(|it| self.item_tex(&it));
-                        let (ir, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-                        if let Some(t) = tex {
-                            ui.painter().image(t, ir, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    let w = pop_w - 16.0;
+                    for (k, (code, title, ready)) in acts.iter().enumerate() {
+                        let resp = ui.horizontal(|ui| {
+                            ui.label(txt(ph::LIGHTNING, 18.0, p.accent));
+                            ui.label(txt(crate::pages::elide(title, chars(w - 26.0 - 96.0)), 14.0, p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(txt(crate::pages::elide(code, 14), 11.5, p.faint)));
+                        });
+                        let resp = ui.interact(resp.response.rect, Id::new(("act", code)), Sense::click());
+                        if sel == Some(k) {
+                            ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft.gamma_multiply(0.5));
                         }
-                        ui.label(txt(crate::pages::elide(name, chars(w - 32.0 - 74.0)), 14.0, p.text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(txt(*kind, 12.0, p.faint)));
-                    });
-                    let resp = ui.interact(resp.response.rect, Id::new(("sr", id)), Sense::click());
-                    if sel == Some(acts.len() + k) {
-                        ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft.gamma_multiply(0.5));
+                        if resp.clicked() {
+                            run_act = Some((code.clone(), *ready));
+                        }
                     }
-                    if resp.clicked() {
-                        open = Some(id.clone());
+                    if !acts.is_empty() && !results.is_empty() {
+                        ui.separator();
                     }
-                }
-            });
+                    for (k, (id, name, kind)) in results.iter().enumerate() {
+                        let resp = ui.horizontal(|ui| {
+                            let it = self.find(id).cloned();
+                            let tex = it.and_then(|it| self.item_tex(&it));
+                            let (ir, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                            if let Some(t) = tex {
+                                ui.painter().image(t, ir, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                            }
+                            ui.label(txt(crate::pages::elide(name, chars(w - 32.0 - 74.0)), 14.0, p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(txt(*kind, 12.0, p.faint)));
+                        });
+                        let resp = ui.interact(resp.response.rect, Id::new(("sr", id)), Sense::click());
+                        if sel == Some(acts.len() + k) {
+                            ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(resp.rect.expand(2.0), p.rs(), p.accent_soft.gamma_multiply(0.5));
+                        }
+                        if resp.clicked() {
+                            open = Some(id.clone());
+                        }
+                    }
+                });
         });
         self.search_pop = pop.response.rect;
         if enter && sel.is_some() {
@@ -1108,19 +1117,25 @@ impl App {
         let fname = file.file_name().unwrap_or_default().to_string_lossy().to_string();
         let (mut apply, mut studio, mut cancel) = (false, false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
         egui::Area::new(Id::new("drop_offer")).order(egui::Order::Foreground).fixed_pos(at + vec2(8.0, 8.0)).constrain(true).show(ctx, |ui| {
-            egui::Frame::new().fill(p.card_hi).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.accent)).inner_margin(Margin::same(14)).shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(110) }).show(ui, |ui| {
-                ui.set_max_width(320.0);
-                ui.horizontal(|ui| {
-                    ui.label(btxt(format!("{}  New icon for {}", ph::IMAGE, crate::pages::elide(&it.name, 26)), 14.0, p.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| cancel |= theme::button(ui, Kind::Ghost, ph::X, "").on_hover_text("Cancel (Esc)").clicked());
+            egui::Frame::new()
+                .fill(p.card_hi)
+                .corner_radius(p.r())
+                .stroke(Stroke::new(1.0_f32, p.accent))
+                .inner_margin(Margin::same(14))
+                .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(110) })
+                .show(ui, |ui| {
+                    ui.set_max_width(320.0);
+                    ui.horizontal(|ui| {
+                        ui.label(btxt(format!("{}  New icon for {}", ph::IMAGE, crate::pages::elide(&it.name, 26)), 14.0, p.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| cancel |= theme::button(ui, Kind::Ghost, ph::X, "").on_hover_text("Cancel (Esc)").clicked());
+                    });
+                    ui.label(txt(crate::pages::elide(&fname, 44), 12.0, p.sub));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        apply = theme::button(ui, Kind::Primary, ph::CHECK, "Apply As-Is").on_hover_text("Convert to a multi-size .ico and apply it (or add it to pending changes)").clicked();
+                        studio = theme::button(ui, Kind::Secondary, ph::MAGIC_WAND, "Style in Studio").on_hover_text("Open it in the Icon Editor, ready to apply to this target").clicked();
+                    });
                 });
-                ui.label(txt(crate::pages::elide(&fname, 44), 12.0, p.sub));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    apply = theme::button(ui, Kind::Primary, ph::CHECK, "Apply As-Is").on_hover_text("Convert to a multi-size .ico and apply it (or add it to pending changes)").clicked();
-                    studio = theme::button(ui, Kind::Secondary, ph::MAGIC_WAND, "Style in Studio").on_hover_text("Open it in the Icon Editor, ready to apply to this target").clicked();
-                });
-            });
         });
         if apply {
             match self.import_icon(&file.to_string_lossy()) {
@@ -1143,14 +1158,7 @@ impl App {
     }
 
     pub fn open_editor(&mut self, id: &str) {
-        self.editor = Some(Editor {
-            id: id.to_string(),
-            choice: None,
-            library: 0,
-            lib_path: String::new(),
-            lib_count: 0,
-            error: None,
-        });
+        self.editor = Some(Editor { id: id.to_string(), choice: None, library: 0, lib_path: String::new(), lib_count: 0, error: None });
     }
 
     fn editor_ui(&mut self, ctx: &egui::Context) {
@@ -1161,13 +1169,7 @@ impl App {
             return;
         };
         let ed = self.editor.as_mut().unwrap();
-        const LIBS: [(&str, &str); 5] = [
-            ("Modern", "imageres.dll"),
-            ("Classic", "shell32.dll"),
-            ("Devices", "DDORes.dll"),
-            ("Network", "netshell.dll"),
-            ("Old school", "moricons.dll"),
-        ];
+        const LIBS: [(&str, &str); 5] = [("Modern", "imageres.dll"), ("Classic", "shell32.dll"), ("Devices", "DDORes.dll"), ("Network", "netshell.dll"), ("Old school", "moricons.dll")];
         if ed.lib_path.is_empty() {
             let sys = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\System32\\";
             ed.lib_path = sys + LIBS[ed.library].1;
@@ -1210,10 +1212,7 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if theme::button(ui, Kind::Secondary, ph::FOLDER_OPEN, "Choose a file…").clicked() {
-                    if let Some(f) = rfd::FileDialog::new()
-                        .add_filter("Icons and pictures", &["ico", "png", "jpg", "jpeg", "bmp", "webp", "exe", "dll", "icl"])
-                        .pick_file()
-                    {
+                    if let Some(f) = rfd::FileDialog::new().add_filter("Icons and pictures", &["ico", "png", "jpg", "jpeg", "bmp", "webp", "exe", "dll", "icl"]).pick_file() {
                         let fs = f.to_string_lossy().to_string();
                         let low = fs.to_lowercase();
                         if low.ends_with(".exe") || low.ends_with(".dll") || low.ends_with(".icl") {
@@ -1327,11 +1326,7 @@ impl App {
             Some(1) => {
                 let choice = self.editor.as_ref().and_then(|e| e.choice.clone()).unwrap_or_default();
                 let (fp, _) = winsys::split_loc(&choice);
-                let res = if std::path::Path::new(&fp).extension().is_some_and(|e| ["exe", "dll", "icl"].contains(&e.to_string_lossy().to_lowercase().as_str())) {
-                    Ok(choice.clone())
-                } else {
-                    self.import_icon(&fp)
-                };
+                let res = if std::path::Path::new(&fp).extension().is_some_and(|e| ["exe", "dll", "icl"].contains(&e.to_string_lossy().to_lowercase().as_str())) { Ok(choice.clone()) } else { self.import_icon(&fp) };
                 match res {
                     Ok(loc) => {
                         let before = self.store.changes.len();
@@ -1343,11 +1338,10 @@ impl App {
                     Err(e) => self.editor.as_mut().unwrap().error = Some(e),
                 }
             }
-            Some(2)
-                if self.reset_item(&id) => {
-                    self.toast(format!("{} is back to the Windows default", it.name), false);
-                    close = true;
-                }
+            Some(2) if self.reset_item(&id) => {
+                self.toast(format!("{} is back to the Windows default", it.name), false);
+                close = true;
+            }
             _ => {}
         }
         if close {
@@ -1418,19 +1412,25 @@ impl App {
             let side = if self.store.settings.sidebar_collapsed { 76.0 } else { 224.0 };
             let ql = if matches!(self.page, Page::FileTypes | Page::Windows | Page::Apps | Page::LiveFolders | Page::Profiles) { 316.0 } else { 0.0 };
             egui::Area::new(Id::new("pending")).order(egui::Order::Foreground).anchor(Align2::CENTER_BOTTOM, vec2((side - ql) / 2.0, -22.0)).show(ctx, |ui| {
-                egui::Frame::new().fill(p.card_hi).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.accent)).inner_margin(Margin::symmetric(18, 10)).shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(100) }).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let n = self.pending.len();
-                        ui.label(btxt(format!("{}  {n} change{} ready", ph::STACK, if n == 1 { "" } else { "s" }), 14.5, p.text));
-                        ui.add_space(16.0);
-                        if theme::button(ui, Kind::Secondary, "", "Discard").clicked() {
-                            self.clear_pending();
-                        }
-                        if theme::button(ui, Kind::Primary, ph::CHECK, "Apply all").clicked() {
-                            self.apply_pending();
-                        }
+                egui::Frame::new()
+                    .fill(p.card_hi)
+                    .corner_radius(p.r())
+                    .stroke(Stroke::new(1.0_f32, p.accent))
+                    .inner_margin(Margin::symmetric(18, 10))
+                    .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(100) })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let n = self.pending.len();
+                            ui.label(btxt(format!("{}  {n} change{} ready", ph::STACK, if n == 1 { "" } else { "s" }), 14.5, p.text));
+                            ui.add_space(16.0);
+                            if theme::button(ui, Kind::Secondary, "", "Discard").clicked() {
+                                self.clear_pending();
+                            }
+                            if theme::button(ui, Kind::Primary, ph::CHECK, "Apply all").clicked() {
+                                self.apply_pending();
+                            }
+                        });
                     });
-                });
             });
         }
         // toast
@@ -1456,7 +1456,17 @@ impl App {
             });
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             // admin prompts stay until acted on or replaced
-            if life > if err { if winsys::needs_admin(&msg) { 20.0 } else { 7.0 } } else { 3.5 } {
+            if life
+                > if err {
+                    if winsys::needs_admin(&msg) {
+                        20.0
+                    } else {
+                        7.0
+                    }
+                } else {
+                    3.5
+                }
+            {
                 self.toast = None;
             }
         }
@@ -1466,25 +1476,31 @@ impl App {
             // under the bell, kept inside the window (372 = 340 content + margins)
             let x = (self.bell.right() - 372.0).min(r.right() - 384.0).max(r.left() + 12.0);
             let area = egui::Area::new(Id::new("notif")).order(egui::Order::Foreground).fixed_pos(pos2(x, self.bell.bottom().max(52.0) + 6.0)).show(ctx, |ui| {
-                egui::Frame::new().fill(p.card).corner_radius(p.r()).stroke(Stroke::new(1.0_f32, p.line)).inner_margin(Margin::same(16)).shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(100) }).show(ui, |ui| {
-                    ui.set_width(340.0);
-                    ui.label(btxt("Notifications", 16.0, p.text));
-                    ui.add_space(6.0);
-                    if self.store.activity.is_empty() {
-                        ui.label(txt("You're all caught up.", 13.5, p.sub));
-                    }
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        for a in self.store.activity.iter().take(30) {
-                            ui.horizontal(|ui| {
-                                ui.label(txt(&a.glyph, 16.0, p.accent));
-                                ui.vertical(|ui| {
-                                    ui.label(txt(&a.text, 13.5, p.text));
-                                    ui.label(txt(state::ago(a.at), 11.5, p.faint));
-                                });
-                            });
+                egui::Frame::new()
+                    .fill(p.card)
+                    .corner_radius(p.r())
+                    .stroke(Stroke::new(1.0_f32, p.line))
+                    .inner_margin(Margin::same(16))
+                    .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(100) })
+                    .show(ui, |ui| {
+                        ui.set_width(340.0);
+                        ui.label(btxt("Notifications", 16.0, p.text));
+                        ui.add_space(6.0);
+                        if self.store.activity.is_empty() {
+                            ui.label(txt("You're all caught up.", 13.5, p.sub));
                         }
+                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            for a in self.store.activity.iter().take(30) {
+                                ui.horizontal(|ui| {
+                                    ui.label(txt(&a.glyph, 16.0, p.accent));
+                                    ui.vertical(|ui| {
+                                        ui.label(txt(&a.text, 13.5, p.text));
+                                        ui.label(txt(state::ago(a.at), 11.5, p.faint));
+                                    });
+                                });
+                            }
+                        });
                     });
-                });
             });
             if ctx.input(|i| i.pointer.any_click()) && !area.response.contains_pointer() && !ctx.input(|i| i.pointer.hover_pos()).is_some_and(|h| self.bell.contains(h)) {
                 self.notif_open = false;
@@ -1598,9 +1614,7 @@ impl eframe::App for App {
             self.inspector(ctx);
         }
         let p = p();
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 32, right: 28, top: 26, bottom: 0 }))
-            .show(ctx, |ui| self.page_ui(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 32, right: 28, top: 26, bottom: 0 })).show(ctx, |ui| self.page_ui(ui));
         self.editor_ui(ctx);
         self.drop_offer_ui(ctx);
         self.studio_apply_modal(ctx);

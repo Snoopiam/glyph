@@ -1,8 +1,5 @@
 //! Palette, fonts and the small set of custom widgets every page shares.
-use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Rect, Response,
-    RichText, Sense, Stroke, StrokeKind, Ui,
-};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui};
 use std::cell::Cell;
 
 #[derive(Clone, Copy)]
@@ -136,13 +133,7 @@ pub fn apply(ctx: &egui::Context, pal: Pal) {
     v.hyperlink_color = pal.accent;
     v.selection.bg_fill = pal.accent_soft;
     v.selection.stroke = Stroke::new(1.0_f32, pal.accent);
-    for (w, fill) in [
-        (&mut v.widgets.noninteractive, pal.card),
-        (&mut v.widgets.inactive, pal.card_hi),
-        (&mut v.widgets.hovered, pal.line),
-        (&mut v.widgets.active, pal.line),
-        (&mut v.widgets.open, pal.card_hi),
-    ] {
+    for (w, fill) in [(&mut v.widgets.noninteractive, pal.card), (&mut v.widgets.inactive, pal.card_hi), (&mut v.widgets.hovered, pal.line), (&mut v.widgets.active, pal.line), (&mut v.widgets.open, pal.card_hi)] {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
         w.corner_radius = pal.rs();
@@ -220,11 +211,7 @@ pub fn btxt(s: impl Into<String>, size: f32, c: Color32) -> RichText {
 
 pub fn card_frame() -> egui::Frame {
     let p = p();
-    egui::Frame::new()
-        .fill(p.card)
-        .corner_radius(p.r())
-        .inner_margin(Margin::symmetric(20, 18))
-        .stroke(Stroke::new(1.0_f32, p.line))
+    egui::Frame::new().fill(p.card).corner_radius(p.r()).inner_margin(Margin::symmetric(20, 18)).stroke(Stroke::new(1.0_f32, p.line))
 }
 
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -324,36 +311,32 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 pub fn segmented(ui: &mut Ui, sel: &mut usize, opts: &[(&str, &str)]) -> bool {
     let p = p();
     let mut changed = false;
-    egui::Frame::new()
-        .fill(if p.dark { p.side } else { p.card_hi })
-        .corner_radius(p.rs())
-        .inner_margin(Margin::same(3))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.horizontal(|ui| {
-                // a right-to-left parent lays items out backwards; reverse so they read left to right
-                let rtl = ui.layout().prefer_right_to_left();
-                let order: Vec<usize> = if rtl { (0..opts.len()).rev().collect() } else { (0..opts.len()).collect() };
-                for i in order {
-                    let (icon, label) = opts[i];
-                    let on = *sel == i;
-                    let text = if icon.is_empty() { label.to_string() } else { format!("{icon}  {label}") };
-                    let galley = ui.painter().layout_no_wrap(text, f(14.0), if on { p.text } else { p.sub });
-                    let (r, resp) = ui.allocate_exact_size(galley.size() + vec2(24.0, 14.0), Sense::click());
-                    if on {
-                        ui.painter().rect_filled(r, p.rs(), p.card_hi);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(r, p.rs(), p.line.gamma_multiply(0.5));
-                    }
-                    let c = if on { p.accent } else { p.sub };
-                    ui.painter().galley_with_override_text_color(r.center() - galley.size() / 2.0, galley, c);
-                    if resp.clicked() && !on {
-                        *sel = i;
-                        changed = true;
-                    }
+    egui::Frame::new().fill(if p.dark { p.side } else { p.card_hi }).corner_radius(p.rs()).inner_margin(Margin::same(3)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.horizontal(|ui| {
+            // a right-to-left parent lays items out backwards; reverse so they read left to right
+            let rtl = ui.layout().prefer_right_to_left();
+            let order: Vec<usize> = if rtl { (0..opts.len()).rev().collect() } else { (0..opts.len()).collect() };
+            for i in order {
+                let (icon, label) = opts[i];
+                let on = *sel == i;
+                let text = if icon.is_empty() { label.to_string() } else { format!("{icon}  {label}") };
+                let galley = ui.painter().layout_no_wrap(text, f(14.0), if on { p.text } else { p.sub });
+                let (r, resp) = ui.allocate_exact_size(galley.size() + vec2(24.0, 14.0), Sense::click());
+                if on {
+                    ui.painter().rect_filled(r, p.rs(), p.card_hi);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(r, p.rs(), p.line.gamma_multiply(0.5));
                 }
-            });
+                let c = if on { p.accent } else { p.sub };
+                ui.painter().galley_with_override_text_color(r.center() - galley.size() / 2.0, galley, c);
+                if resp.clicked() && !on {
+                    *sel = i;
+                    changed = true;
+                }
+            }
         });
+    });
     changed
 }
 
@@ -362,33 +345,34 @@ pub fn tabs(ui: &mut Ui, sel: &mut usize, labels: &[(String, Option<String>)], c
     let p = p();
     let mut changed = false;
     let start = ui.cursor().min;
-    let rect = ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 22.0;
-        for (i, (label, badge)) in labels.iter().enumerate() {
-            let on = *sel == i;
-            let c = if on { p.accent } else { p.sub };
-            let g = ui.painter().layout_no_wrap(label.clone(), f(15.5), c);
-            let bg = badge.as_ref().map(|b| ui.painter().layout_no_wrap(b.clone(), bf(10.5), p.accent));
-            let w = g.size().x + bg.as_ref().map_or(0.0, |b| b.size().x + 8.0);
-            let (r, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
-            let resp = code_hint(resp, codes.get(i).map_or("", |s| s.as_str()));
-            let c = if resp.hovered() && !on { p.text } else { c };
-            ui.painter().galley_with_override_text_color(pos2(r.left(), r.top() + 4.0), g, c);
-            if let Some(b) = bg {
-                ui.painter().galley(pos2(r.right() - b.size().x, r.top() + 8.0), b, p.accent);
+    let rect = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 22.0;
+            for (i, (label, badge)) in labels.iter().enumerate() {
+                let on = *sel == i;
+                let c = if on { p.accent } else { p.sub };
+                let g = ui.painter().layout_no_wrap(label.clone(), f(15.5), c);
+                let bg = badge.as_ref().map(|b| ui.painter().layout_no_wrap(b.clone(), bf(10.5), p.accent));
+                let w = g.size().x + bg.as_ref().map_or(0.0, |b| b.size().x + 8.0);
+                let (r, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+                let resp = code_hint(resp, codes.get(i).map_or("", |s| s.as_str()));
+                let c = if resp.hovered() && !on { p.text } else { c };
+                ui.painter().galley_with_override_text_color(pos2(r.left(), r.top() + 4.0), g, c);
+                if let Some(b) = bg {
+                    ui.painter().galley(pos2(r.right() - b.size().x, r.top() + 8.0), b, p.accent);
+                }
+                if on {
+                    let u = Rect::from_min_max(pos2(r.left(), r.bottom() - 3.0), pos2(r.right(), r.bottom()));
+                    ui.painter().rect_filled(u, CornerRadius::same(2), p.accent);
+                }
+                if resp.clicked() && !on {
+                    *sel = i;
+                    changed = true;
+                }
             }
-            if on {
-                let u = Rect::from_min_max(pos2(r.left(), r.bottom() - 3.0), pos2(r.right(), r.bottom()));
-                ui.painter().rect_filled(u, CornerRadius::same(2), p.accent);
-            }
-            if resp.clicked() && !on {
-                *sel = i;
-                changed = true;
-            }
-        }
-    })
-    .response
-    .rect;
+        })
+        .response
+        .rect;
     let y = rect.bottom() + 0.5;
     ui.painter().hline(start.x..=ui.max_rect().right(), y, Stroke::new(1.0_f32, p.line));
     changed
@@ -420,7 +404,13 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: &str, label: &str) -> Response {
         Kind::Ghost => (Color32::TRANSPARENT, p.sub, Stroke::NONE),
         Kind::Warn => (p.warn, Color32::from_rgb(40, 28, 0), Stroke::NONE),
     };
-    let text = if icon.is_empty() { label.to_string() } else if label.is_empty() { icon.to_string() } else { format!("{icon}  {label}") };
+    let text = if icon.is_empty() {
+        label.to_string()
+    } else if label.is_empty() {
+        icon.to_string()
+    } else {
+        format!("{icon}  {label}")
+    };
     let g = ui.painter().layout_no_wrap(text, bf(14.0), color);
     let (r, resp) = ui.allocate_exact_size(g.size() + vec2(28.0, 18.0), Sense::click());
     let fill = if resp.hovered() {

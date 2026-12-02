@@ -172,7 +172,8 @@ impl App {
                 Some(img) => {
                     // staged, not temp: it may wait in the pending queue; Glyph copies it when applying
                     // and sweeps it once applied or discarded
-                    let path = crate::state::staged_dir().join(format!("glyph-ql-{}-{}.ico", crate::state::now(), crate::folderart::design_hash(&crate::folderart::Design { emblem: Some(it.id.clone()), ..Default::default() })));
+                    let path =
+                        crate::state::staged_dir().join(format!("glyph-ql-{}-{}.ico", crate::state::now(), crate::folderart::design_hash(&crate::folderart::Design { emblem: Some(it.id.clone()), ..Default::default() })));
                     match iconedit::export_ico(&img, &path) {
                         Ok(()) => self.set_icon(&it.id, format!("{},0", path.display())),
                         Err(e) => self.toast(format!("Couldn't save the styled icon: {e}"), true),
@@ -319,7 +320,13 @@ impl App {
                             let on = self.ql.style == Some(*s);
                             let g = ui.painter().layout_no_wrap(label.to_string(), f(13.0), if on { p.on_accent } else { p.text });
                             let (cr, resp) = ui.allocate_exact_size(g.size() + vec2(20.0, 12.0), Sense::click());
-                            let fill = if on { p.accent } else if resp.hovered() { p.card_hi } else { p.card };
+                            let fill = if on {
+                                p.accent
+                            } else if resp.hovered() {
+                                p.card_hi
+                            } else {
+                                p.card
+                            };
                             ui.painter().rect(cr, CornerRadius::same(cr.height() as u8 / 2), fill, Stroke::new(1.0_f32, if on { p.accent } else { p.line }), StrokeKind::Inside);
                             ui.painter().galley(cr.center() - g.size() / 2.0, g, p.text);
                             if resp.on_hover_text(s.blurb()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {

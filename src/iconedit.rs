@@ -280,7 +280,11 @@ pub fn remove_background(img: &mut RgbaImage, mode: BgRemoveMode, tol: f32, feat
     let (tol, feather) = (tol.clamp(0.0, 1.0), feather.clamp(0.0, 1.0));
     let keep = |c: [u8; 4], k: [u8; 4]| {
         let d = (0..3).map(|i| (c[i] as i32 - k[i] as i32).abs()).sum::<i32>() as f32 / 765.0;
-        if feather <= 0.0 { (d > tol) as u8 as f32 } else { smooth(tol, tol + feather, d) }
+        if feather <= 0.0 {
+            (d > tol) as u8 as f32
+        } else {
+            smooth(tol, tol + feather, d)
+        }
     };
     let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)];
     let mut fac = vec![1.0f32; (w * h) as usize];
@@ -584,8 +588,8 @@ fn card_mask(img: &RgbaImage) -> Option<Vec<bool>> {
         return None;
     }
     let reach = (n as f32 * 0.16) as i64; // how deep a rim may be
-    // walk inward from each edge: past any soft drop shadow (alpha < 250) and the antialiased
-    // outline, and past one colour change (a rim)
+                                          // walk inward from each edge: past any soft drop shadow (alpha < 250) and the antialiased
+                                          // outline, and past one colour change (a rim)
     let mut samples: Vec<((i64, i64), [u8; 4], i64)> = Vec::new();
     let mut firsts: Vec<[u8; 4]> = Vec::new();
     for t in [0.3, 0.5, 0.7] {
@@ -669,10 +673,12 @@ fn card_mask(img: &RgbaImage) -> Option<Vec<bool>> {
     for _ in 0..2 {
         let grown: Vec<usize> = (0..w * h)
             .filter(|&i| !card[i as usize] && card_px(px(i % w, i / w)))
-            .filter(|&i| [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dy)| {
-                let (nx, ny) = (i % w + dx, i / w + dy);
-                nx >= 0 && ny >= 0 && nx < w && ny < h && card[(ny * w + nx) as usize]
-            }))
+            .filter(|&i| {
+                [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dy)| {
+                    let (nx, ny) = (i % w + dx, i / w + dy);
+                    nx >= 0 && ny >= 0 && nx < w && ny < h && card[(ny * w + nx) as usize]
+                })
+            })
             .map(|i| i as usize)
             .collect();
         grown.into_iter().for_each(|i| card[i] = true);
@@ -722,11 +728,13 @@ fn card_mask(img: &RgbaImage) -> Option<Vec<bool>> {
     let r = (n / 256).max(1);
     let keep: Vec<bool> = (0..(w * h) as usize).map(|i| !card[i] && img.as_raw()[i * 4 + 3] >= 128).collect();
     let all_in = |m: &[bool], x: i64, y: i64, want: bool| {
-        (-r..=r).all(|dy| (-r..=r).all(|dx| {
-            let (nx, ny) = (x + dx, y + dy);
-            let v = nx >= 0 && ny >= 0 && nx < w && ny < h && m[(ny * w + nx) as usize];
-            v == want
-        }))
+        (-r..=r).all(|dy| {
+            (-r..=r).all(|dx| {
+                let (nx, ny) = (x + dx, y + dy);
+                let v = nx >= 0 && ny >= 0 && nx < w && ny < h && m[(ny * w + nx) as usize];
+                v == want
+            })
+        })
     };
     let core: Vec<bool> = (0..w * h).map(|i| keep[i as usize] && all_in(&keep, i % w, i / w, true)).collect();
     for i in 0..w * h {
@@ -786,7 +794,11 @@ fn morph(m: &[bool], n: usize, r: i64, grow: bool) -> Vec<bool> {
                     all &= v;
                 }
             }
-            if grow { any } else { all }
+            if grow {
+                any
+            } else {
+                all
+            }
         })
         .collect()
 }
@@ -1332,7 +1344,15 @@ fn line(src: &RgbaImage, acc: C3, s: f32) -> RgbaImage {
             let outline = [(1, 0), (-1, 0), (0, 1), (0, -1), (2, 0), (-2, 0), (0, 2), (0, -2)].iter().any(|(dx, dy)| at(&a, x + dx, y + dy) < 0.5);
             let (g, gx, gy) = grad[y as usize * n + x as usize];
             // thin to the ridge across the edge: one line per edge instead of a band that bloats into blobs
-            let (dx, dy) = if gx.abs() > 2.0 * gy.abs() { (1, 0) } else if gy.abs() > 2.0 * gx.abs() { (0, 1) } else if gx * gy > 0.0 { (1, 1) } else { (1, -1) };
+            let (dx, dy) = if gx.abs() > 2.0 * gy.abs() {
+                (1, 0)
+            } else if gy.abs() > 2.0 * gx.abs() {
+                (0, 1)
+            } else if gx * gy > 0.0 {
+                (1, 1)
+            } else {
+                (1, -1)
+            };
             let ridge = g >= gm(x + dx, y + dy) && g >= gm(x - dx, y - dy);
             mask[y as usize * n + x as usize] = outline || (g > thr && ridge);
             sil[y as usize * n + x as usize] = outline;
@@ -1463,7 +1483,11 @@ mod tests {
         // opaque white disc on transparent *black*: straight-alpha resizing greys the rim
         let im = RgbaImage::from_fn(64, 64, |x, y| {
             let d = ((x as f32 - 31.5).powi(2) + (y as f32 - 31.5).powi(2)).sqrt();
-            if d < 20.0 { image::Rgba([255, 255, 255, 255]) } else { image::Rgba([0, 0, 0, 0]) }
+            if d < 20.0 {
+                image::Rgba([255, 255, 255, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
         });
         let r = resize_premul(&im, 23, 23);
         assert!(r.pixels().filter(|p| p.0[3] > 0).all(|p| p.0[0] >= 250), "rim stays white");
@@ -1551,7 +1575,10 @@ mod tests {
             let (u, v) = ((x as f32 - 63.5) / 56.0, (y as f32 - 63.5) / 56.0);
             let d = (u.abs().powi(5) + v.abs().powi(5)).powf(0.2);
             if d <= 1.0 {
-                let c = match rim { Some(r) if d > 0.88 => r, _ => fill };
+                let c = match rim {
+                    Some(r) if d > 0.88 => r,
+                    _ => fill,
+                };
                 *p = image::Rgba([c[0], c[1], c[2], 255]);
             }
         }
@@ -1775,12 +1802,15 @@ mod tests {
         assert!(out.get_pixel(1, 1).0[3] < 40);
     }
 
-
     /// A plain disc of `c` on transparent: a symbol with nothing on it (strip_card leaves it alone).
     fn disc(n: u32, c: [u8; 3]) -> RgbaImage {
         RgbaImage::from_fn(n, n, |x, y| {
             let d = (x as f32 - n as f32 / 2.0 + 0.5).hypot(y as f32 - n as f32 / 2.0 + 0.5);
-            if d < n as f32 * 0.4 { image::Rgba([c[0], c[1], c[2], 255]) } else { image::Rgba([0, 0, 0, 0]) }
+            if d < n as f32 * 0.4 {
+                image::Rgba([c[0], c[1], c[2], 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
         })
     }
 

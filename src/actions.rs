@@ -3,10 +3,10 @@
 //! their typed arguments lives in registry.rs.
 use crate::app::{App, Page};
 use crate::iconedit::{self, Style};
+pub use crate::registry::*;
 use crate::state;
 use crate::winsys;
 use eframe::egui;
-pub use crate::registry::*;
 use serde_json::{json, Value};
 
 pub fn style_code(s: Style) -> &'static str {
@@ -53,9 +53,8 @@ impl App {
         let p = crate::theme::p();
         let title = def(&cmd.code).map(|d| d.title).unwrap_or("Unknown action");
         let mut answer = None;
-        let m = egui::Modal::new(egui::Id::new("ext_confirm"))
-            .frame(egui::Frame::new().fill(p.card).corner_radius(p.r()).inner_margin(egui::Margin::same(24)).stroke(egui::Stroke::new(1.0_f32, p.accent)))
-            .show(ctx, |ui| {
+        let m =
+            egui::Modal::new(egui::Id::new("ext_confirm")).frame(egui::Frame::new().fill(p.card).corner_radius(p.r()).inner_margin(egui::Margin::same(24)).stroke(egui::Stroke::new(1.0_f32, p.accent))).show(ctx, |ui| {
                 ui.set_width(480.0);
                 ui.horizontal(|ui| {
                     ui.label(crate::theme::txt(egui_phosphor::regular::ROBOT, 26.0, p.accent));
@@ -400,7 +399,9 @@ impl App {
                 }
                 self.studio.ensure_before();
                 let pr = &self.studio.boards[idx[0]].prep;
-                Ok(json!({"artboards": idx, "scale": pr.scale, "radius": pr.radius, "squircle": pr.squircle, "remove_bg": pr.bg_mode != iconedit::BgRemoveMode::Off, "bg_mode": format!("{:?}", pr.bg_mode), "bg_tolerance": pr.bg_tolerance, "bg_feather": pr.bg_feather, "shadow": pr.shadow, "tint": pr.tint, "accent": format!("#{:02x}{:02x}{:02x}", self.studio.accent[0], self.studio.accent[1], self.studio.accent[2])}))
+                Ok(
+                    json!({"artboards": idx, "scale": pr.scale, "radius": pr.radius, "squircle": pr.squircle, "remove_bg": pr.bg_mode != iconedit::BgRemoveMode::Off, "bg_mode": format!("{:?}", pr.bg_mode), "bg_tolerance": pr.bg_tolerance, "bg_feather": pr.bg_feather, "shadow": pr.shadow, "tint": pr.tint, "accent": format!("#{:02x}{:02x}{:02x}", self.studio.accent[0], self.studio.accent[1], self.studio.accent[2])}),
+                )
             }
             "editor.stylize" => {
                 let name = c.get("style").or(c.get("name")).ok_or("Missing `style` (glass, mesh, skeuo, neu or line)")?;
@@ -439,11 +440,8 @@ impl App {
                 let idx = self.scope(c)?;
                 self.studio.ensure_before();
                 let batch = c.get("scope").is_some_and(|s| s != "focused");
-                let files: Vec<(usize, std::path::PathBuf)> = if batch {
-                    idx.iter().map(|&i| (i, path.join(format!("{}-styled.{fmt}", crate::studio::safe_name(&self.studio.boards[i].name))))).collect()
-                } else {
-                    vec![(idx[0], path.clone())]
-                };
+                let files: Vec<(usize, std::path::PathBuf)> =
+                    if batch { idx.iter().map(|&i| (i, path.join(format!("{}-styled.{fmt}", crate::studio::safe_name(&self.studio.boards[i].name))))).collect() } else { vec![(idx[0], path.clone())] };
                 if dry {
                     return preview(json!({"write": files.iter().map(|f| json!({"artboard": f.0, "file": f.1, "overwrites": f.1.exists()})).collect::<Vec<_>>(), "format": fmt}));
                 }
@@ -488,7 +486,9 @@ impl App {
                 }
                 let colors = preset.map(|i| crate::folderart::PRESETS.get(i).copied().ok_or("preset must be 0 to 9")).transpose()?;
                 if dry {
-                    return preview(json!({"enabled": enabled.unwrap_or(self.store.live.enabled), "preset": preset, "base": base.map(|b| b.code()), "paint_folders_in": self.store.live.places, "put_back": if enabled == Some(false) { self.store.live.painted.len() } else { 0 }}));
+                    return preview(
+                        json!({"enabled": enabled.unwrap_or(self.store.live.enabled), "preset": preset, "base": base.map(|b| b.code()), "paint_folders_in": self.store.live.places, "put_back": if enabled == Some(false) { self.store.live.painted.len() } else { 0 }}),
+                    );
                 }
                 if let Some((b, f)) = colors {
                     self.store.live.design.back = crate::folderart::Layer::Color(b);

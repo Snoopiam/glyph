@@ -136,7 +136,10 @@ impl App {
                     }
                     let input = &mut self.ai_key_input[k];
                     let can = !input.trim().is_empty();
-                    if ui.add_enabled(can, egui::Button::new(btxt(format!("{}  Save", ph::LOCK_KEY), 13.5, if can { p.on_accent } else { p.faint })).fill(if can { p.accent } else { p.card_hi }).min_size(vec2(84.0, 32.0))).clicked() {
+                    if ui
+                        .add_enabled(can, egui::Button::new(btxt(format!("{}  Save", ph::LOCK_KEY), 13.5, if can { p.on_accent } else { p.faint })).fill(if can { p.accent } else { p.card_hi }).min_size(vec2(84.0, 32.0)))
+                        .clicked()
+                    {
                         match winsys::cred_set(e.key_target().unwrap_or_default(), input.trim()) {
                             Ok(()) => {
                                 let t = input.trim();
@@ -203,7 +206,11 @@ impl App {
             row(ui, "Let assistants apply changes without asking", "Off: Glyph asks you before an assistant or link changes any icon or folder.", |ui| {
                 *dirty |= toggle(ui, &mut s.ai_autoapprove).changed();
             });
-            let (status, col) = if self.bridge_on { (format!("Listening on 127.0.0.1:{} (this PC only, token protected)", crate::bridge::PORT), p.ok) } else { ("Off: another copy of Glyph already has it, or this is a test run".to_string(), p.warn) };
+            let (status, col) = if self.bridge_on {
+                (format!("Listening on 127.0.0.1:{} (this PC only, token protected)", crate::bridge::PORT), p.ok)
+            } else {
+                ("Off: another copy of Glyph already has it, or this is a test run".to_string(), p.warn)
+            };
             row(ui, "Assistant bridge", &status, |ui| {
                 ui.label(txt(ph::CIRCLE, 12.0, col));
             });

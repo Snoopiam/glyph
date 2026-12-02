@@ -78,7 +78,29 @@ pub struct Board {
 
 impl Board {
     fn new(id: u64, src: RgbaImage, name: String, target: Option<String>, pos: Vec2) -> Board {
-        Board { id, src: Arc::new(src), name, target, prep: Prep::default(), before: None, after: None, style: None, pos, undo: vec![], redo: vec![], out: None, history: vec![], sel: true, gen_prep: None, busy: None, last_prep: None, stale: true, tex: vec![], hist_tex: vec![], version: 0 }
+        Board {
+            id,
+            src: Arc::new(src),
+            name,
+            target,
+            prep: Prep::default(),
+            before: None,
+            after: None,
+            style: None,
+            pos,
+            undo: vec![],
+            redo: vec![],
+            out: None,
+            history: vec![],
+            sel: true,
+            gen_prep: None,
+            busy: None,
+            last_prep: None,
+            stale: true,
+            tex: vec![],
+            hist_tex: vec![],
+            version: 0,
+        }
     }
 
     /// Swap in a new source picture (one undo step), keeping the artboard's target and adjustments.
@@ -617,9 +639,7 @@ pub fn card_droppable(f: &Path) -> bool {
 
 pub fn droppable(files: &[PathBuf]) -> (Vec<PathBuf>, usize) {
     const EXTS: [&str; 8] = ["png", "ico", "svg", "jpg", "jpeg", "webp", "bmp", "gif"];
-    let (ok, bad): (Vec<PathBuf>, Vec<PathBuf>) = files.iter().cloned().partition(|f| {
-        f.is_file() && f.extension().is_some_and(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
-    });
+    let (ok, bad): (Vec<PathBuf>, Vec<PathBuf>) = files.iter().cloned().partition(|f| f.is_file() && f.extension().is_some_and(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str())));
     (ok, bad.len())
 }
 
@@ -1256,7 +1276,13 @@ impl App {
             } else if r.hovered() && *enabled {
                 painter.rect_filled(br, p.rs(), p.card_hi);
             }
-            let c = if !enabled { p.faint } else if *on { p.accent } else { p.text };
+            let c = if !enabled {
+                p.faint
+            } else if *on {
+                p.accent
+            } else {
+                p.text
+            };
             painter.text(br.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, *icon, f(17.0), c);
             painter.text(br.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, *label, f(11.0), if *on { p.accent } else { p.sub });
             let hint = match k {
@@ -1316,14 +1342,37 @@ impl App {
         if btn(&painter, if compact { 30.0 } else { 46.0 }, fit, false, "fit", "Fit all artboards in view (Ctrl+0)") {
             st.fit(rect.size());
         }
-        if btn(&painter, if compact { 30.0 } else { 66.0 }, tidy, false, "tidy", &if compact { format!("Tidy grid: re-pack the artboards into neat rows
-{counts}") } else { "Tidy grid: re-pack the artboards into neat rows".into() }) {
+        if btn(
+            &painter,
+            if compact { 30.0 } else { 66.0 },
+            tidy,
+            false,
+            "tidy",
+            &if compact {
+                format!(
+                    "Tidy grid: re-pack the artboards into neat rows
+{counts}"
+                )
+            } else {
+                "Tidy grid: re-pack the artboards into neat rows".into()
+            },
+        ) {
             st.tidy();
             st.fit(rect.size());
         }
         if !compact {
-            btn(&painter, 170.0, counts, false, "count", &format!("Ctrl+A selects all, Delete closes the selected
-~{} MB of pictures in memory", st.memory_mb()));
+            btn(
+                &painter,
+                170.0,
+                counts,
+                false,
+                "count",
+                &format!(
+                    "Ctrl+A selects all, Delete closes the selected
+~{} MB of pictures in memory",
+                    st.memory_mb()
+                ),
+            );
         }
         let clear_hint = format!("Clear all: close every artboard ({n} open)");
         if btn(&painter, 30.0, ph::TRASH.into(), st.confirm_clear, "clear", &clear_hint) && n > 0 {
@@ -1428,7 +1477,13 @@ impl App {
                 for (k, s) in Style::ALL.iter().enumerate() {
                     let on = st.style == *s;
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
-                    let fill = if on { p.accent_soft } else if resp.hovered() { p.card_hi } else { p.card };
+                    let fill = if on {
+                        p.accent_soft
+                    } else if resp.hovered() {
+                        p.card_hi
+                    } else {
+                        p.card
+                    };
                     ui.painter().rect(r, p.rs(), fill, Stroke::new(1.0_f32, if on { p.accent } else { p.line }), StrokeKind::Inside);
                     let th = Rect::from_min_size(r.min + vec2(6.0, 6.0), vec2(38.0, 38.0));
                     if let Some(t) = st.previews.get(k) {
@@ -1460,7 +1515,13 @@ impl App {
                 ui.add_space(6.0);
                 let busy = st.busy();
                 let ready = n > 0 && !busy && issue.is_none();
-                let label = if busy { "Generating…".to_string() } else if n > 1 { format!("Generate for {n}") } else { "Generate Style".to_string() };
+                let label = if busy {
+                    "Generating…".to_string()
+                } else if n > 1 {
+                    format!("Generate for {n}")
+                } else {
+                    "Generate Style".to_string()
+                };
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), if ready { Sense::click() } else { Sense::hover() });
                 let fill = if ready && resp.hovered() { theme::lerp(p.accent, Color32::WHITE, 0.12) } else { p.accent };
                 ui.painter().rect_filled(r, p.rs(), if ready || busy { fill } else { p.card_hi });
@@ -1576,7 +1637,6 @@ impl App {
                     }
                     st.spread(&old, &np);
                 }
-
             });
             ui.add_space(6.0);
             let y = ui.cursor().top();
@@ -1702,7 +1762,17 @@ impl App {
                     let Some(it) = self.find(&id).cloned() else { continue };
                     let sel = self.studio.apply_sel.as_deref() == Some(id.as_str());
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-                    ui.painter().rect_filled(r, p.rs(), if sel { p.accent_soft } else if resp.hovered() { p.card_hi } else { Color32::TRANSPARENT });
+                    ui.painter().rect_filled(
+                        r,
+                        p.rs(),
+                        if sel {
+                            p.accent_soft
+                        } else if resp.hovered() {
+                            p.card_hi
+                        } else {
+                            Color32::TRANSPARENT
+                        },
+                    );
                     if let Some(t) = self.item_tex(&it) {
                         ui.painter().image(t, Rect::from_center_size(r.left_center() + vec2(22.0, 0.0), vec2(26.0, 26.0)), UV, Color32::WHITE);
                     }
@@ -1747,12 +1817,15 @@ impl App {
 /// Collapsible tree group with a count.
 fn group(ui: &mut Ui, icon: &str, title: &str, n: usize, open: bool, body: impl FnOnce(&mut Ui)) {
     let p = p();
-    egui::CollapsingHeader::new(btxt(format!("{icon}  {title}"), 12.5, p.text)).id_salt(title).default_open(open).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        body(ui);
-    })
-    .header_response
-    .on_hover_text(format!("{n} items"));
+    egui::CollapsingHeader::new(btxt(format!("{icon}  {title}"), 12.5, p.text))
+        .id_salt(title)
+        .default_open(open)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            body(ui);
+        })
+        .header_response
+        .on_hover_text(format!("{n} items"));
 }
 
 /// One draggable, clickable tree row.

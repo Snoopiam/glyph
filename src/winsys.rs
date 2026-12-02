@@ -5,27 +5,16 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
-};
+use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ};
 use windows::Win32::Storage::FileSystem::{
-    GetFileAttributesW, SetFileAttributesW,FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
-    FILE_FLAGS_AND_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
+    GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
 };
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, STGM_READ, STGM_READWRITE,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ, STGM_READWRITE};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    ExtractIconExW, IShellLinkW, SHChangeNotify, SHDefExtractIconW, SHGetFileInfoW,
-    SHGetImageList, SHGetStockIconInfo, SHParseDisplayName, ShellLink, SHCNE_ASSOCCHANGED,
-    SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW, SHFILEINFOW, SHGFI_FLAGS,
-    SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_JUMBO,
-    SHSTOCKICONID, SHSTOCKICONINFO,
+    ExtractIconExW, IShellLinkW, SHChangeNotify, SHDefExtractIconW, SHGetFileInfoW, SHGetImageList, SHGetStockIconInfo, SHParseDisplayName, ShellLink, SHCNE_ASSOCCHANGED, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_IDLIST,
+    SHCNF_PATHW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_JUMBO, SHSTOCKICONID, SHSTOCKICONINFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, REG_SZ};
@@ -132,13 +121,7 @@ fn load_icon_sized(src: &Src, jumbo: bool) -> Option<Rgba> {
                 let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
                 SHParseDisplayName(&HSTRING::from(name.as_str()), None, &mut pidl, 0, None).ok()?;
                 let mut info = SHFILEINFOW::default();
-                let r = SHGetFileInfoW(
-                    PCWSTR(pidl as *const u16),
-                    FILE_FLAGS_AND_ATTRIBUTES(0),
-                    Some(&mut info),
-                    std::mem::size_of::<SHFILEINFOW>() as u32,
-                    SHGFI_PIDL | SHGFI_SYSICONINDEX,
-                );
+                let r = SHGetFileInfoW(PCWSTR(pidl as *const u16), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_PIDL | SHGFI_SYSICONINDEX);
                 CoTaskMemFree(Some(pidl as *const _));
                 (r != 0).then_some(info.iIcon)
             }
@@ -163,13 +146,7 @@ fn load_icon_sized(src: &Src, jumbo: bool) -> Option<Rgba> {
 
 unsafe fn sys_index(path: &[u16], attr: FILE_FLAGS_AND_ATTRIBUTES, extra: SHGFI_FLAGS) -> Option<i32> {
     let mut info = SHFILEINFOW::default();
-    let r = SHGetFileInfoW(
-        PCWSTR(path.as_ptr()),
-        attr,
-        Some(&mut info),
-        std::mem::size_of::<SHFILEINFOW>() as u32,
-        SHGFI_SYSICONINDEX | extra,
-    );
+    let r = SHGetFileInfoW(PCWSTR(path.as_ptr()), attr, Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | extra);
     (r != 0).then_some(info.iIcon)
 }
 
@@ -193,15 +170,7 @@ unsafe fn hicon_to_rgba(h: HICON) -> Option<Rgba> {
     let (w, hgt) = (bm.bmWidth.max(1) as usize, bm.bmHeight.max(1) as usize);
     let dc = CreateCompatibleDC(None);
     let mut bi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w as i32,
-            biHeight: -(hgt as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
+        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(hgt as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
         ..Default::default()
     };
     let mut px = vec![0u8; w * hgt * 4];
@@ -337,9 +306,7 @@ pub fn restore(t: &Target, b: &Backup) -> Result<(), String> {
 /// The icon location currently set for a target, if any.
 pub fn read(t: &Target) -> Option<String> {
     match t {
-        Target::Reg { hklm, path, value } => {
-            root(*hklm).open_subkey(path).ok()?.get_raw_value(value).ok().and_then(|v| reg_str(&v)).map(|v| v.0)
-        }
+        Target::Reg { hklm, path, value } => root(*hklm).open_subkey(path).ok()?.get_raw_value(value).ok().and_then(|v| reg_str(&v)).map(|v| v.0),
         Target::Lnk(p) => lnk_icon(p),
         Target::Folder(d) => ini_get(&ini_read(d).0, "IconResource"),
     }
@@ -366,41 +333,23 @@ fn notify(t: &Target) {
 pub fn filetype_target(ext: &str) -> Target {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let hkcr = RegKey::predef(HKEY_CLASSES_ROOT);
-    let choice = hkcu
-        .open_subkey(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice"))
-        .and_then(|k| k.get_value::<String, _>("ProgId"))
-        .ok();
-    let progid = choice
-        .or_else(|| hkcr.open_subkey(ext).and_then(|k| k.get_value::<String, _>("")).ok())
-        .filter(|s| !s.is_empty() && hkcr.open_subkey(s).is_ok());
+    let choice = hkcu.open_subkey(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice")).and_then(|k| k.get_value::<String, _>("ProgId")).ok();
+    let progid = choice.or_else(|| hkcr.open_subkey(ext).and_then(|k| k.get_value::<String, _>("")).ok()).filter(|s| !s.is_empty() && hkcr.open_subkey(s).is_ok());
     let key = progid.unwrap_or_else(|| ext.to_string());
     Target::Reg { hklm: false, path: format!(r"Software\Classes\{key}\DefaultIcon"), value: String::new() }
 }
 
 pub fn clsid_target(clsid: &str, value: &str) -> Target {
-    Target::Reg {
-        hklm: false,
-        path: format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{clsid}\DefaultIcon"),
-        value: value.into(),
-    }
+    Target::Reg { hklm: false, path: format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{clsid}\DefaultIcon"), value: value.into() }
 }
 
 pub fn shell_icon_target(index: u32) -> Target {
-    Target::Reg {
-        hklm: true,
-        path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons".into(),
-        value: index.to_string(),
-    }
+    Target::Reg { hklm: true, path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons".into(), value: index.to_string() }
 }
 
 /// Every extension Windows knows about (HKEY_CLASSES_ROOT\.xxx).
 pub fn known_extensions() -> Vec<String> {
-    RegKey::predef(HKEY_CLASSES_ROOT)
-        .enum_keys()
-        .filter_map(Result::ok)
-        .filter(|k| k.starts_with('.') && k.len() > 1 && !k.contains(' '))
-        .map(|k| k.to_lowercase())
-        .collect()
+    RegKey::predef(HKEY_CLASSES_ROOT).enum_keys().filter_map(Result::ok).filter(|k| k.starts_with('.') && k.len() > 1 && !k.contains(' ')).map(|k| k.to_lowercase()).collect()
 }
 
 // ---------------------------------------------------------------- shortcuts
@@ -423,7 +372,6 @@ pub fn lnk_icon(path: &str) -> Option<String> {
         (!s.is_empty()).then(|| format!("{s},{idx}"))
     }
 }
-
 
 fn lnk_set_icon(path: &str, icon: &str, idx: i32) -> windows::core::Result<()> {
     unsafe {
@@ -772,9 +720,7 @@ pub fn hook_drops(ctx: &eframe::egui::Context) -> bool {
     use windows::Win32::System::Ole::RevokeDragDrop;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Shell::{DragAcceptFiles, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        ChangeWindowMessageFilterEx, EnumThreadWindows, GetWindow, IsWindowVisible, GW_OWNER, MSGFLT_ALLOW, WM_COPYDATA, WM_DROPFILES,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{ChangeWindowMessageFilterEx, EnumThreadWindows, GetWindow, IsWindowVisible, GW_OWNER, MSGFLT_ALLOW, WM_COPYDATA, WM_DROPFILES};
     unsafe extern "system" fn find(h: HWND, out: LPARAM) -> BOOL {
         if IsWindowVisible(h).as_bool() && GetWindow(h, GW_OWNER).is_err() {
             *(out.0 as *mut HWND) = h;
