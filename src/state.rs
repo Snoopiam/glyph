@@ -54,6 +54,8 @@ pub struct Settings {
     pub ai_engine: crate::ai::Engine,
     pub comfy_url: String,
     pub comfy_workflow: String,
+    /// OpenAI image model (empty: the built-in default).
+    pub openai_model: String,
 }
 
 impl Default for Settings {
@@ -78,6 +80,7 @@ impl Default for Settings {
             ai_engine: crate::ai::Engine::Local,
             comfy_url: crate::ai::COMFY_DEFAULT_URL.into(),
             comfy_workflow: String::new(),
+            openai_model: String::new(),
         }
     }
 }

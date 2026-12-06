@@ -41,7 +41,7 @@ Free and open source (MIT). Native Rust, no account, nothing leaves your PC.<br>
 <p align="center"><img src="docs/screenshots/ai-engines.png" width="860" alt="Settings, AI Engines: masked OpenAI and Fal.ai key fields saved to Windows Credential Manager, and the local ComfyUI address and workflow picker"></p>
 
 The five styles render offline with the built-in shader, no setup. For true 3D renders pick an
-engine in the Icon Editor: **OpenAI Image Edit** (`gpt-image-1`), **Fal.ai Flux** (image-to-image)
+engine in the Icon Editor: **OpenAI Image Edit** (`gpt-image-1` by default, another GPT Image model can be set in Settings), **Fal.ai Flux** (image-to-image)
 or **Local ComfyUI**. Add keys in Settings → AI Engines; they are stored as Windows credentials
 (`Glyph/openai`, `Glyph/fal`), never in Glyph's files. ComfyUI uses a built-in img2img graph with
 your first checkpoint, or your own API-format workflow with `{{image}}`, `{{prompt}}`,
