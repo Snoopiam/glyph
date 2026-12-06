@@ -379,7 +379,7 @@ impl App {
         let mut link_err = None;
         match startup {
             // a link that started the app: same path as any outside request (no one waits for the reply)
-            Some(Ok(cmd)) => ext.push_back(crate::bridge::Request { cmd, reply: std::sync::mpsc::channel().0 }),
+            Some(Ok(cmd)) => ext.push_back(crate::bridge::Request { cmd, link: true, reply: std::sync::mpsc::channel().0 }),
             Some(Err(e)) => link_err = Some((format!("Couldn't open that glyph:// link: {e}"), true, 0.0)),
             None => {}
         }

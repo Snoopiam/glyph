@@ -201,7 +201,7 @@ impl App {
             row(ui, "Developer / AI Action Codes", "Hover any tab or button to see its Action Code and glyph:// link. Right-click copies the code, Shift+right-click the link. Ctrl+K runs codes too.", |ui| {
                 *dirty |= toggle(ui, &mut s.show_codes).changed();
             });
-            row(ui, "Let assistants apply changes without asking", "Off: Glyph asks you before an assistant or link changes any icon or folder.", |ui| {
+            row(ui, "Let assistants apply changes without asking", "Off: Glyph asks you before an assistant changes any icon or folder. glyph:// links always ask.", |ui| {
                 *dirty |= toggle(ui, &mut s.ai_autoapprove).changed();
             });
             let (status, col) = if self.bridge_on {

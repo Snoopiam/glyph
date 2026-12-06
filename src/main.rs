@@ -57,7 +57,7 @@ fn main() -> eframe::Result<()> {
     let link = arg("--uri").map(|u| actions::Cmd::parse(&u)).or_else(|| arg("--edit").map(|p| Ok(actions::Cmd::new("editor.load").with("path", p))));
     // a link that doesn't parse still opens Glyph, which says what was wrong (not silently dropped)
     let startup = match link {
-        Some(Ok(cmd)) => match bridge::call(&cmd) {
+        Some(Ok(cmd)) => match bridge::call_link(&cmd) {
             Ok(_) => std::process::exit(0),
             Err(_) => Some(Ok(cmd)),
         },

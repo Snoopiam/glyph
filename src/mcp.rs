@@ -21,15 +21,24 @@ pub fn info_path() -> PathBuf {
     data_dir().join("bridge.json")
 }
 
-pub fn rpc_request(id: u64, token: &str, cmd: &Cmd) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": RPC_METHOD, "params": {"auth": token, "code": cmd.code, "args": cmd.args}})
+/// `params.source` says where a request came from. Only "link" (a `glyph://` link or Explorer's
+/// "Edit with Glyph", which any web page or file can start) changes anything: those always ask
+/// before changing Windows, even when assistants are allowed to apply changes.
+pub const SOURCE_LINK: &str = "link";
+
+pub fn rpc_request(id: u64, token: &str, cmd: &Cmd, link: bool) -> Value {
+    let mut params = json!({"auth": token, "code": cmd.code, "args": cmd.args});
+    if link {
+        params["source"] = json!(SOURCE_LINK);
+    }
+    json!({"jsonrpc": "2.0", "id": id, "method": RPC_METHOD, "params": params})
 }
 
 /// Send one action to a bridge. Outer Err = can't reach it; inner = the action's own result.
-pub fn call_at(addr: SocketAddr, token: &str, cmd: &Cmd) -> Result<Result<Value, String>, String> {
+pub fn send_at(addr: SocketAddr, token: &str, cmd: &Cmd, link: bool) -> Result<Result<Value, String>, String> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).map_err(|_| "Glyph isn't running")?;
     s.set_read_timeout(Some(Duration::from_secs(320))).ok();
-    writeln!(s, "{}", rpc_request(1, token, cmd)).map_err(|e| e.to_string())?;
+    writeln!(s, "{}", rpc_request(1, token, cmd, link)).map_err(|e| e.to_string())?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&line).map_err(|_| "No answer from Glyph")?;
@@ -40,9 +49,20 @@ pub fn call_at(addr: SocketAddr, token: &str, cmd: &Cmd) -> Result<Result<Value,
 }
 
 pub fn call(cmd: &Cmd) -> Result<Result<Value, String>, String> {
+    send(cmd, false)
+}
+
+/// Like [`call`], for a `glyph://` link or "Edit with Glyph": the app always asks before it
+/// changes anything.
+#[allow(dead_code)] // glyph-mcp.exe shares this file but never opens links
+pub fn call_link(cmd: &Cmd) -> Result<Result<Value, String>, String> {
+    send(cmd, true)
+}
+
+fn send(cmd: &Cmd, link: bool) -> Result<Result<Value, String>, String> {
     let info: Value = std::fs::read_to_string(info_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).ok_or("Glyph isn't running")?;
     let port = info["port"].as_u64().unwrap_or(PORT as u64) as u16;
-    call_at(SocketAddr::from(([127, 0, 0, 1], port)), info["token"].as_str().unwrap_or(""), cmd)
+    send_at(SocketAddr::from(([127, 0, 0, 1], port)), info["token"].as_str().unwrap_or(""), cmd, link)
 }
 
 /// The desktop app: ourselves, or glyph.exe beside glyph-mcp.exe.
