@@ -65,6 +65,16 @@ fn main() -> eframe::Result<()> {
         None => None,
     };
 
+    // one Glyph at a time: a second copy would keep its own list of changes and overwrite the
+    // first one's backups when it saves. Bring the open window forward instead.
+    if shot.is_none() {
+        let wait = if args.iter().any(|a| a == winsys::AFTER_RESTART) { std::time::Duration::from_secs(15) } else { std::time::Duration::ZERO };
+        if !winsys::single_instance(wait) {
+            winsys::show_running_glyph();
+            std::process::exit(0);
+        }
+    }
+
     let icon = brand::app_icon(64);
     let mut vp = egui::ViewportBuilder::default().with_title(brand::TITLE).with_inner_size([1440.0, 900.0]).with_min_inner_size([980.0, 640.0]).with_decorations(false).with_icon(egui::IconData {
         rgba: icon.into_raw(),

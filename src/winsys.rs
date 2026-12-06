@@ -688,8 +688,55 @@ pub fn restart_as_admin() -> bool {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let exe = std::env::current_exe().unwrap_or_default();
-    let r = unsafe { ShellExecuteW(HWND::default(), &HSTRING::from("runas"), &HSTRING::from(exe.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    // --after-restart: the new copy waits for this one to close instead of deferring to it
+    let r = unsafe { ShellExecuteW(HWND::default(), &HSTRING::from("runas"), &HSTRING::from(exe.as_os_str()), &HSTRING::from(AFTER_RESTART), PCWSTR::null(), SW_SHOWNORMAL) };
     r.0 as isize > 32
+}
+
+/// Passed to the copy that [`restart_as_admin`] starts.
+pub const AFTER_RESTART: &str = "--after-restart";
+
+/// Per-session name of the "one Glyph at a time" lock.
+const INSTANCE_MUTEX: &str = r"Local\Glyph.SingleInstance";
+
+/// Take the one-copy lock, waiting up to `wait` for another Glyph to close (an admin restart
+/// starts us before the old window has gone). False when another copy still holds it: two
+/// copies would each keep their own list of changes, and the last to save would drop the
+/// other's backups. The handle stays open until this process exits, which releases the lock.
+pub fn single_instance(wait: std::time::Duration) -> bool {
+    named_lock(INSTANCE_MUTEX, wait)
+}
+
+fn named_lock(name: &str, wait: std::time::Duration) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    let start = std::time::Instant::now();
+    loop {
+        // an elevated copy's lock can't be opened from a normal one (access denied): also "taken"
+        if let Ok(h) = unsafe { CreateMutexW(None, false, &HSTRING::from(name)) } {
+            if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                return true;
+            }
+            let _ = unsafe { CloseHandle(h) };
+        }
+        if start.elapsed() >= wait {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// Bring the Glyph window that's already open to the front (restored if minimized).
+pub fn show_running_glyph() {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
+    unsafe {
+        if let Ok(h) = FindWindowW(PCWSTR::null(), &HSTRING::from(crate::brand::TITLE)) {
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(h);
+        }
+    }
 }
 
 /// Is this a "needs administrator rights" error (shown with an inline Restart button)?
@@ -894,6 +941,16 @@ mod tests {
         assert!(!context_menu_at(&base));
         set_context_menu_at(&base, false, exe).unwrap(); // removing twice is fine
         let _ = r.delete_subkey_all(&base);
+    }
+
+    #[test]
+    fn only_one_holder_of_the_instance_lock() {
+        // a test-only name, so a Glyph running on this PC doesn't interfere
+        let name = format!(r"Local\GlyphLockTest{}", std::process::id());
+        assert!(named_lock(&name, std::time::Duration::ZERO), "first copy gets the lock");
+        let t = std::time::Instant::now();
+        assert!(!named_lock(&name, std::time::Duration::from_millis(500)), "a second copy is refused");
+        assert!(t.elapsed() >= std::time::Duration::from_millis(500), "and it waited before giving up");
     }
 
     #[test]

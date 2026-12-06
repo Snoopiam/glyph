@@ -511,6 +511,10 @@ impl App {
                     Some(false) => {
                         let n = self.store.live.painted.len();
                         self.live_off();
+                        let left = self.store.live.painted.len();
+                        if left > 0 {
+                            return Err(self.take_error(&format!("{left} folder(s) couldn't be put back")));
+                        }
                         Ok(json!({"enabled": false, "restored": n}))
                     }
                     Some(true) => {

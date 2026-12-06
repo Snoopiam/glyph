@@ -127,6 +127,9 @@ pub struct Store {
     pub last_backup: Option<u64>,
     pub shortcuts_checked: Option<u64>,
     pub seen_at: u64,
+    /// Set when state.json couldn't be read in full: what was kept and where the original went.
+    #[serde(skip)]
+    pub load_problem: Option<String>,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -175,10 +178,63 @@ pub fn ago(t: u64) -> String {
     }
 }
 
+/// Copy an unreadable state.json next to itself as `state-unreadable-<time>.json`.
+fn keep_aside(path: &std::path::Path) -> Option<PathBuf> {
+    let dst = path.with_file_name(format!("state-unreadable-{}.json", now()));
+    std::fs::copy(path, &dst).ok().map(|_| dst)
+}
+
+fn problem_text(why: &str, lost: usize, kept: Option<&std::path::Path>) -> String {
+    let lost = if lost > 0 { format!(" {lost} saved icon change(s) couldn't be recovered.") } else { String::new() };
+    match kept {
+        Some(k) => format!("Glyph's saved state had a problem ({why}).{lost} The original file is kept at {}.", k.display()),
+        None => format!("Glyph's saved state had a problem ({why}).{lost} The original file couldn't be copied aside."),
+    }
+}
+
+/// Every part of a state.json that still reads on its own. Returns the store and how many
+/// changes or painted folders had to be dropped.
+fn salvage(v: &serde_json::Value) -> (Store, usize) {
+    use serde::de::DeserializeOwned;
+    fn part<T: DeserializeOwned>(v: &serde_json::Value, k: &str) -> Option<T> {
+        v.get(k).and_then(|x| serde_json::from_value(x.clone()).ok())
+    }
+    fn each<T: DeserializeOwned>(v: Option<&serde_json::Value>, lost: &mut usize) -> BTreeMap<String, T> {
+        let mut out = BTreeMap::new();
+        for (k, x) in v.and_then(|x| x.as_object()).into_iter().flatten() {
+            match serde_json::from_value(x.clone()) {
+                Ok(t) => {
+                    out.insert(k.clone(), t);
+                }
+                Err(_) => *lost += 1,
+            }
+        }
+        out
+    }
+    let mut lost = 0;
+    let d = Store::default();
+    let changes = each(v.get("changes"), &mut lost);
+    let live = part(v, "live").unwrap_or_else(|| Live { enabled: v["live"]["enabled"].as_bool().unwrap_or(false), painted: each(v["live"].get("painted"), &mut lost), ..Live::default() });
+    let s = Store {
+        changes,
+        live,
+        profiles: part(v, "profiles").unwrap_or(d.profiles),
+        active_profile: part(v, "active_profile").unwrap_or(d.active_profile),
+        activity: part(v, "activity").unwrap_or(d.activity),
+        settings: part(v, "settings").unwrap_or(d.settings),
+        personal: part(v, "personal").unwrap_or(d.personal),
+        last_backup: part(v, "last_backup").unwrap_or(d.last_backup),
+        shortcuts_checked: part(v, "shortcuts_checked").unwrap_or(d.shortcuts_checked),
+        seen_at: part(v, "seen_at").unwrap_or(d.seen_at),
+        load_problem: None,
+    };
+    (s, lost)
+}
+
 impl Store {
     pub fn load() -> Store {
         migrate_old_data();
-        let mut s: Store = std::fs::read_to_string(data_dir().join("state.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut s = Store::load_from(&data_dir());
         // old defaults from before the rebrand become the new ones
         if s.personal.name == "Iconsmith" {
             s.personal.name = "Glyph".into();
@@ -188,6 +244,34 @@ impl Store {
         }
         s
     }
+
+    /// Read `state.json` from `dir`. The file holds the only record of how to put original icons
+    /// back, so a file that doesn't read cleanly (cut short, or written by a newer Glyph) is
+    /// never just replaced by an empty one: it is copied aside first, and every part that still
+    /// reads (each change and painted folder on its own) is kept.
+    pub fn load_from(dir: &std::path::Path) -> Store {
+        let path = dir.join("state.json");
+        let text = match std::fs::read(&path) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Store::default(),
+            Err(e) => {
+                // exists but can't be read (locked by another program?): copying it may work
+                let kept = keep_aside(&path);
+                return Store { load_problem: Some(problem_text(&e.to_string(), 0, kept.as_deref())), ..Store::default() };
+            }
+        };
+        if let Ok(s) = serde_json::from_str::<Store>(&text) {
+            return s;
+        }
+        let kept = keep_aside(&path);
+        let (s, lost) = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) => salvage(&v),
+            Err(_) => (Store::default(), 0),
+        };
+        let why = if lost == 0 && s.changes.is_empty() && s.live.painted.is_empty() { "it couldn't be read" } else { "parts of it couldn't be read" };
+        Store { load_problem: Some(problem_text(why, lost, kept.as_deref())), ..s }
+    }
+
     pub fn save(&self) {
         let dir = data_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -202,5 +286,76 @@ impl Store {
     pub fn log(&mut self, glyph: &str, text: impl Into<String>) {
         self.activity.insert(0, Activity { at: now(), glyph: glyph.into(), text: text.into() });
         self.activity.truncate(200);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("glyph-state-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn change(icon: &str) -> Change {
+        Change { name: "PDF".into(), target: Target::Folder(r"C:\x".into()), icon: icon.into(), backup: Backup { prev: Some("old.ico,0".into()), expand: false, created: false }, at: 1 }
+    }
+
+    #[test]
+    fn backups_survive_a_save_and_load() {
+        let d = scratch("roundtrip");
+        let mut s = Store::default();
+        s.changes.insert("ft:.pdf".into(), change("new.ico,0"));
+        s.live.painted.insert(r"C:\f".into(), Backup { prev: None, expand: false, created: true });
+        std::fs::write(d.join("state.json"), serde_json::to_string(&s).unwrap()).unwrap();
+        let back = Store::load_from(&d);
+        assert!(back.load_problem.is_none());
+        assert_eq!(back.changes["ft:.pdf"].backup.prev.as_deref(), Some("old.ico,0"));
+        assert!(back.live.painted[r"C:\f"].created);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn no_file_is_a_clean_first_run() {
+        let d = scratch("missing");
+        let s = Store::load_from(&d);
+        assert!(s.load_problem.is_none() && s.changes.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_from_a_newer_glyph_keeps_every_backup_it_can() {
+        let d = scratch("newer");
+        let mut s = Store::default();
+        s.changes.insert("ft:.pdf".into(), change("a.ico,0"));
+        s.changes.insert("ft:.txt".into(), change("b.ico,0"));
+        let mut v = serde_json::to_value(&s).unwrap();
+        // a settings value and a target kind this version doesn't know
+        v["settings"]["ai_engine"] = serde_json::json!("SomeFutureEngine");
+        v["changes"]["ft:.txt"]["target"] = serde_json::json!({"Cloud": "x"});
+        std::fs::write(d.join("state.json"), v.to_string()).unwrap();
+        let back = Store::load_from(&d);
+        assert!(back.changes.contains_key("ft:.pdf"), "the readable change is kept");
+        assert!(!back.changes.contains_key("ft:.txt"));
+        let msg = back.load_problem.expect("the problem is reported");
+        assert!(msg.contains("1 saved icon change"), "{msg}");
+        let kept: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("state-unreadable-")).collect();
+        assert_eq!(kept.len(), 1, "the original is copied aside");
+        assert_eq!(std::fs::read_to_string(kept[0].path()).unwrap(), v.to_string());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_cut_short_file_is_kept_aside_not_lost() {
+        let d = scratch("cut");
+        std::fs::write(d.join("state.json"), r#"{"changes": {"ft:.pdf": {"name": "P"#).unwrap();
+        let back = Store::load_from(&d);
+        assert!(back.changes.is_empty());
+        assert!(back.load_problem.is_some());
+        assert!(std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("state-unreadable-")));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
