@@ -301,7 +301,7 @@ mod tests {
     }
 
     fn change(icon: &str) -> Change {
-        Change { name: "PDF".into(), target: Target::Folder(r"C:\x".into()), icon: icon.into(), backup: Backup { prev: Some("old.ico,0".into()), expand: false, created: false }, at: 1 }
+        Change { name: "PDF".into(), target: Target::Folder(r"C:\x".into()), icon: icon.into(), backup: Backup { prev: Some("old.ico,0".into()), expand: false, created: false, was_readonly: None }, at: 1 }
     }
 
     #[test]
@@ -309,7 +309,7 @@ mod tests {
         let d = scratch("roundtrip");
         let mut s = Store::default();
         s.changes.insert("ft:.pdf".into(), change("new.ico,0"));
-        s.live.painted.insert(r"C:\f".into(), Backup { prev: None, expand: false, created: true });
+        s.live.painted.insert(r"C:\f".into(), Backup { prev: None, expand: false, created: true, was_readonly: None });
         std::fs::write(d.join("state.json"), serde_json::to_string(&s).unwrap()).unwrap();
         let back = Store::load_from(&d);
         assert!(back.load_problem.is_none());

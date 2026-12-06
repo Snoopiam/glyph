@@ -49,13 +49,20 @@ pub fn com_init() {
 
 /// Split "C:\x\y.dll,-12" into (path, index). A missing index means 0.
 pub fn split_loc(loc: &str) -> (String, i32) {
+    let (p, i) = split_loc_raw(loc);
+    (expand(&p), i)
+}
+
+/// [`split_loc`] without expanding `%SystemRoot%`-style variables: shortcuts store those as
+/// written, and Restore must put back exactly what was there.
+pub fn split_loc_raw(loc: &str) -> (String, i32) {
     let loc = loc.trim().trim_matches('"');
     if let Some((p, i)) = loc.rsplit_once(',') {
         if let Ok(i) = i.trim().parse() {
-            return (expand(p.trim().trim_matches('"')), i);
+            return (p.trim().trim_matches('"').to_string(), i);
         }
     }
-    (expand(loc), 0)
+    (loc.to_string(), 0)
 }
 
 /// `%SystemRoot%`-style variables expanded the way Windows does (Win32 ExpandEnvironmentStringsW:
@@ -215,6 +222,10 @@ pub struct Backup {
     pub prev: Option<String>,
     pub expand: bool,
     pub created: bool,
+    /// Folders: whether the folder was already read-only (Glyph sets it so Explorer reads
+    /// desktop.ini). None in backups from before v0.1.4: left as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was_readonly: Option<bool>,
 }
 
 fn root(hklm: bool) -> RegKey {
@@ -253,19 +264,20 @@ pub fn apply(t: &Target, icon: &str) -> Result<Backup, String> {
             let prev = k.get_raw_value(value).ok().and_then(|v| reg_str(&v));
             // a %SystemRoot%-style path must stay REG_EXPAND_SZ or Windows reads it literally
             reg_write(&k, value, icon, icon.contains('%')).map_err(err)?;
-            Backup { expand: prev.as_ref().is_some_and(|p| p.1), prev: prev.map(|p| p.0), created }
+            Backup { expand: prev.as_ref().is_some_and(|p| p.1), prev: prev.map(|p| p.0), created, was_readonly: None }
         }
         Target::Lnk(p) => {
             let prev = lnk_icon(p);
-            let (ip, ii) = split_loc(icon);
+            let (ip, ii) = split_loc_raw(icon);
             lnk_set_icon(p, &ip, ii).map_err(err)?;
             Backup { prev, ..Default::default() }
         }
         Target::Folder(dir) => {
             let (text, existed) = ini_read(dir);
             let prev = ini_get(&text, "IconResource");
+            let was_readonly = folder_attrs(dir).map(|a| a & FILE_ATTRIBUTE_READONLY.0 != 0);
             ini_write(dir, &ini_set(&text, "IconResource", Some(icon))).map_err(err)?;
-            Backup { prev, created: !existed, expand: false }
+            Backup { prev, created: !existed, expand: false, was_readonly }
         }
     };
     notify(t);
@@ -289,7 +301,7 @@ pub fn restore(t: &Target, b: &Backup) -> Result<(), String> {
             }
         }
         Target::Lnk(p) => {
-            let (ip, ii) = b.prev.as_deref().map(split_loc).unwrap_or_default();
+            let (ip, ii) = b.prev.as_deref().map(split_loc_raw).unwrap_or_default();
             lnk_set_icon(p, &ip, ii).map_err(err)?;
         }
         Target::Folder(dir) => {
@@ -299,6 +311,12 @@ pub fn restore(t: &Target, b: &Backup) -> Result<(), String> {
             if b.created && text.lines().filter(|l| !l.trim().is_empty()).count() <= 1 {
                 set_attrs(&ini, FILE_ATTRIBUTE_NORMAL.0);
                 std::fs::remove_file(&ini).map_err(err)?;
+                // the read-only mark Glyph added only told Explorer to read that desktop.ini
+                if b.was_readonly == Some(false) {
+                    if let Some(a) = folder_attrs(dir) {
+                        set_attrs(Path::new(dir), a & !FILE_ATTRIBUTE_READONLY.0);
+                    }
+                }
             } else {
                 ini_write(dir, &text).map_err(err)?;
             }
@@ -504,6 +522,11 @@ pub fn ini_set(text: &str, key: &str, val: Option<&str>) -> String {
         }
     }
     out.join("\r\n") + "\r\n"
+}
+
+fn folder_attrs(dir: &str) -> Option<u32> {
+    let a = unsafe { GetFileAttributesW(&HSTRING::from(dir)) };
+    (a != INVALID_FILE_ATTRIBUTES).then_some(a)
 }
 
 fn set_attrs(p: &Path, a: u32) {
@@ -861,6 +884,8 @@ mod tests {
         assert_eq!(ini_get(&n, "IconResource").as_deref(), Some("c.ico,0"));
         assert_eq!(split_loc("C:\\a b\\x.dll,-12"), ("C:\\a b\\x.dll".into(), -12));
         assert_eq!(split_loc("C:\\x.ico"), ("C:\\x.ico".into(), 0));
+        // shortcuts keep %variables% as written, so Restore puts back the exact text
+        assert_eq!(split_loc_raw(r"%SystemRoot%\System32\shell32.dll,3"), (r"%SystemRoot%\System32\shell32.dll".into(), 3));
     }
 
     #[test]
@@ -878,8 +903,10 @@ mod tests {
         let ft = Target::Folder(dir.to_string_lossy().to_string());
         let b = apply(&ft, "C:\\Windows\\System32\\imageres.dll,4").unwrap();
         assert_eq!(read(&ft).as_deref(), Some("C:\\Windows\\System32\\imageres.dll,4"));
+        assert!(folder_attrs(&dir.to_string_lossy()).unwrap() & FILE_ATTRIBUTE_READONLY.0 != 0, "Explorer needs the folder read-only");
         restore(&ft, &b).unwrap();
         assert!(!dir.join("desktop.ini").exists());
+        assert_eq!(folder_attrs(&dir.to_string_lossy()).unwrap() & FILE_ATTRIBUTE_READONLY.0, 0, "Restore takes back the read-only mark it added");
         set_attrs(&dir, FILE_ATTRIBUTE_NORMAL.0);
         let _ = std::fs::remove_dir(&dir);
     }

@@ -2044,7 +2044,7 @@ mod tests {
         std::fs::create_dir_all(&ok).unwrap();
         std::fs::create_dir_all(&bad).unwrap();
         let key = |p: &std::path::Path| p.to_string_lossy().to_string();
-        let b = winsys::Backup { prev: Some("old.ico,0".into()), expand: false, created: false };
+        let b = winsys::Backup { prev: Some("old.ico,0".into()), expand: false, created: false, was_readonly: None };
         let mut painted = BTreeMap::new();
         painted.insert(key(&ok), b.clone());
         painted.insert(key(&bad), b.clone());
