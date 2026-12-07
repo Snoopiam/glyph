@@ -45,6 +45,8 @@ impl Engine {
 /// Engine settings that aren't secrets (kept in Glyph's settings file).
 #[derive(Clone, Debug, Default)]
 pub struct Config {
+    /// OpenAI image model; empty uses [`OPENAI_DEFAULT_MODEL`].
+    pub openai_model: String,
     pub comfy_url: String,
     /// Path to a ComfyUI workflow in API format; empty uses the built-in img2img graph.
     pub comfy_workflow: String,
@@ -225,8 +227,13 @@ fn url_enc(s: &str) -> String {
 
 // ------------------------------------------------------------------ engines
 
+/// The OpenAI image model used when Settings leaves it empty: one that supports image edits
+/// with a transparent background. Newer GPT Image models can be picked in Settings.
+pub const OPENAI_DEFAULT_MODEL: &str = "gpt-image-1";
+
 pub struct OpenAi {
     pub key: String,
+    pub model: String,
     pub http: Arc<dyn Http>,
 }
 
@@ -238,7 +245,7 @@ impl IconStylizerProvider for OpenAi {
         let prompt = style_prompt(req.style, &req.prompt, req.strength);
         let img = png(src);
         let (ct, body) =
-            multipart(&[("model", Part::Text("gpt-image-1")), ("prompt", Part::Text(&prompt)), ("size", Part::Text("1024x1024")), ("background", Part::Text("transparent")), ("image", Part::File("artboard.png", &img))]);
+            multipart(&[("model", Part::Text(&self.model)), ("prompt", Part::Text(&prompt)), ("size", Part::Text("1024x1024")), ("background", Part::Text("transparent")), ("image", Part::File("artboard.png", &img))]);
         let r = self.http.send("https://api.openai.com/v1/images/edits", &[("Authorization", format!("Bearer {}", self.key))], Some((&ct, body)))?;
         let v = json_of(r, "OpenAI")?;
         let b64 = v.pointer("/data/0/b64_json").and_then(Value::as_str).ok_or("OpenAI returned no image")?;
@@ -473,7 +480,10 @@ pub fn provider(engine: Engine, cfg: &Config, key: impl Fn(&str) -> Option<Strin
     let need_key = |e: Engine| -> Result<String, String> { key(e.key_target().unwrap_or_default()).filter(|k| !k.trim().is_empty()).ok_or_else(|| format!("{} needs an API key.", e.name())) };
     Ok(match engine {
         Engine::Local => Arc::new(LocalShader),
-        Engine::OpenAI => Arc::new(OpenAi { key: need_key(engine)?, http }),
+        Engine::OpenAI => {
+            let model = cfg.openai_model.trim();
+            Arc::new(OpenAi { key: need_key(engine)?, model: if model.is_empty() { OPENAI_DEFAULT_MODEL } else { model }.to_string(), http })
+        }
         Engine::Fal => Arc::new(Fal { key: need_key(engine)?, http }),
         Engine::Comfy => {
             let workflow = if cfg.comfy_workflow.trim().is_empty() { None } else { Some(std::fs::read_to_string(&cfg.comfy_workflow).map_err(|e| format!("Couldn't read the ComfyUI workflow: {e}"))?) };
@@ -563,10 +573,24 @@ mod tests {
     }
 
     #[test]
+    fn openai_model_comes_from_settings() {
+        let resp = json!({"data": [{"b64_json": crate::registry::base64(&out_png())}]}).to_string().into_bytes();
+        for (setting, want) in [("", OPENAI_DEFAULT_MODEL), ("  gpt-image-2  ", "gpt-image-2")] {
+            let m = Mock::new(vec![("api.openai.com/v1/images/edits", 200, resp.clone())]);
+            let cfg = Config { openai_model: setting.into(), ..Default::default() };
+            let p = provider(Engine::OpenAI, &cfg, |_: &str| Some("sk-test".into()), m.clone()).unwrap();
+            p.stylize(&src(), &req()).unwrap();
+            let (_, _, body) = m.req("images/edits");
+            let text = String::from_utf8_lossy(&body.unwrap().1).into_owned();
+            assert!(text.contains(&format!("\r\n\r\n{want}\r\n")), "model {want:?} sent for setting {setting:?}");
+        }
+    }
+
+    #[test]
     fn openai_sends_multipart_edit_and_decodes_the_image() {
         let resp = json!({"data": [{"b64_json": crate::registry::base64(&out_png())}]}).to_string().into_bytes();
         let m = Mock::new(vec![("api.openai.com/v1/images/edits", 200, resp)]);
-        let out = OpenAi { key: "sk-test".into(), http: m.clone() }.stylize(&src(), &req()).unwrap();
+        let out = OpenAi { key: "sk-test".into(), model: OPENAI_DEFAULT_MODEL.into(), http: m.clone() }.stylize(&src(), &req()).unwrap();
         assert_eq!((out.width(), out.height()), (64, 64), "scaled to the artboard size");
         assert!(red(&out));
         let (_, headers, body) = m.req("images/edits");
@@ -581,7 +605,7 @@ mod tests {
     #[test]
     fn service_errors_come_back_readable() {
         let m = Mock::new(vec![("images/edits", 401, br#"{"error":{"message":"Incorrect API key provided"}}"#.to_vec())]);
-        let e = OpenAi { key: "bad".into(), http: m }.stylize(&src(), &req()).unwrap_err();
+        let e = OpenAi { key: "bad".into(), model: OPENAI_DEFAULT_MODEL.into(), http: m }.stylize(&src(), &req()).unwrap_err();
         assert!(e.contains("401") && e.contains("Incorrect API key") && e.contains("Settings → AI Engines"), "{e}");
     }
 

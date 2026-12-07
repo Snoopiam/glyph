@@ -379,9 +379,14 @@ impl App {
         let mut link_err = None;
         match startup {
             // a link that started the app: same path as any outside request (no one waits for the reply)
-            Some(Ok(cmd)) => ext.push_back(crate::bridge::Request { cmd, reply: std::sync::mpsc::channel().0 }),
+            Some(Ok(cmd)) => ext.push_back(crate::bridge::Request { cmd, link: true, reply: std::sync::mpsc::channel().0 }),
             Some(Err(e)) => link_err = Some((format!("Couldn't open that glyph:// link: {e}"), true, 0.0)),
             None => {}
+        }
+        // a state.json that didn't read cleanly: say so (the original was copied aside)
+        if let Some(m) = store.load_problem.clone() {
+            store.log(ph::WARNING, m.clone());
+            link_err = link_err.or(Some((m, true, 0.0)));
         }
         let mut app = App {
             store,
@@ -774,14 +779,19 @@ impl App {
 
     pub fn live_off(&mut self) {
         let painted = std::mem::take(&mut self.store.live.painted);
-        for (dir, b) in &painted {
-            let _ = winsys::restore(&Target::Folder(dir.clone()), b);
-        }
+        let total = painted.len();
+        let (kept, first_err) = restore_painted(painted, |dir, b| winsys::restore(&Target::Folder(dir.to_string()), b));
+        let failed = kept.len();
+        // folders that couldn't be put back keep their backup, so turning Live Folders off again retries them
+        self.store.live.painted = kept;
         self.store.live.enabled = false;
-        if !painted.is_empty() {
-            self.store.log(ph::FOLDERS, format!("Live folders off: {} folders put back", painted.len()));
+        if total > 0 {
+            self.store.log(ph::FOLDERS, format!("Live folders off: {} folders put back", total - failed));
         }
         self.store.save();
+        if let Some(e) = first_err {
+            self.toast(format!("Put back {} of {total} folders. {failed} couldn't be changed and stay listed to try again: {e}", total - failed), true);
+        }
     }
 
     // ------------------------------------------------------------ chrome
@@ -1856,8 +1866,12 @@ impl App {
                     self.live_running = false;
                     if !self.store.live.enabled {
                         // turned off while the job ran: put back what it just painted
-                        for (dir, b) in &new {
-                            let _ = winsys::restore(&Target::Folder(dir.clone()), b);
+                        let (kept, err) = restore_painted(new.into_iter().collect(), |dir, b| winsys::restore(&Target::Folder(dir.to_string()), b));
+                        if !kept.is_empty() {
+                            // keep their backups so turning Live Folders off again can retry them
+                            self.store.live.painted.extend(kept);
+                            self.store.save();
+                            self.toast(format!("Some folders painted just now couldn't be put back: {}", err.unwrap_or_default()), true);
                         }
                         continue;
                     }
@@ -1997,9 +2011,55 @@ impl eframe::App for App {
     }
 }
 
+/// Put painted folders back. Returns the ones that couldn't be (with their backups) and the
+/// first error, so a failure never throws away the only record of a folder's original icon.
+fn restore_painted(painted: BTreeMap<String, winsys::Backup>, mut restore: impl FnMut(&str, &winsys::Backup) -> Result<(), String>) -> (BTreeMap<String, winsys::Backup>, Option<String>) {
+    let mut kept = BTreeMap::new();
+    let mut first_err = None;
+    for (dir, b) in painted {
+        let path = std::path::Path::new(&dir);
+        if !path.exists() {
+            // on a drive that isn't plugged in: keep it for next time; deleted: nothing to put back
+            if path.ancestors().last().is_some_and(|root| !root.as_os_str().is_empty() && !root.exists()) {
+                kept.insert(dir, b);
+            }
+            continue;
+        }
+        if let Err(e) = restore(&dir, &b) {
+            first_err.get_or_insert(e);
+            kept.insert(dir, b);
+        }
+    }
+    (kept, first_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_folders_that_fail_to_restore_keep_their_backup() {
+        let root = std::env::temp_dir().join(format!("glyph-live-off-{}", std::process::id()));
+        let (ok, bad) = (root.join("ok"), root.join("bad"));
+        std::fs::create_dir_all(&ok).unwrap();
+        std::fs::create_dir_all(&bad).unwrap();
+        let key = |p: &std::path::Path| p.to_string_lossy().to_string();
+        let b = winsys::Backup { prev: Some("old.ico,0".into()), expand: false, created: false, was_readonly: None };
+        let mut painted = BTreeMap::new();
+        painted.insert(key(&ok), b.clone());
+        painted.insert(key(&bad), b.clone());
+        painted.insert(key(&root.join("deleted")), b.clone());
+        painted.insert(r"Q:\no-such-drive\f".to_string(), b.clone());
+        let (kept, err) = restore_painted(painted, |dir, _| if dir.ends_with("bad") { Err("access denied".into()) } else { Ok(()) });
+        assert_eq!(err.as_deref(), Some("access denied"));
+        assert!(kept.contains_key(&key(&bad)), "a failed folder stays listed with its backup");
+        assert!(!kept.contains_key(&key(&ok)), "a restored folder is done");
+        assert!(!kept.contains_key(&key(&root.join("deleted"))), "a deleted folder has nothing to put back");
+        if !std::path::Path::new(r"Q:\").exists() {
+            assert!(kept.contains_key(r"Q:\no-such-drive\f"), "a drive that isn't plugged in is kept for later");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn back_walks_the_page_history() {

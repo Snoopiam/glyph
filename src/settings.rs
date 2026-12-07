@@ -152,6 +152,14 @@ impl App {
                 });
             }
         });
+        card(ui, |ui| {
+            let s = &mut self.store.settings;
+            row(ui, "OpenAI model", &format!("Which GPT Image model renders styles. Empty uses {}. Newer models may not support transparent backgrounds.", crate::ai::OPENAI_DEFAULT_MODEL), |ui| {
+                if ui.add(egui::TextEdit::singleline(&mut s.openai_model).hint_text(crate::ai::OPENAI_DEFAULT_MODEL).desired_width(230.0).margin(Margin::symmetric(8, 6))).lost_focus() {
+                    changed = true;
+                }
+            });
+        });
         section(ui, ph::DESKTOP_TOWER, "Local ComfyUI");
         card(ui, |ui| {
             let s = &mut self.store.settings;
@@ -201,7 +209,7 @@ impl App {
             row(ui, "Developer / AI Action Codes", "Hover any tab or button to see its Action Code and glyph:// link. Right-click copies the code, Shift+right-click the link. Ctrl+K runs codes too.", |ui| {
                 *dirty |= toggle(ui, &mut s.show_codes).changed();
             });
-            row(ui, "Let assistants apply changes without asking", "Off: Glyph asks you before an assistant or link changes any icon or folder.", |ui| {
+            row(ui, "Let assistants apply changes without asking", "Off: Glyph asks you before an assistant changes any icon or folder. glyph:// links always ask.", |ui| {
                 *dirty |= toggle(ui, &mut s.ai_autoapprove).changed();
             });
             let (status, col) = if self.bridge_on {

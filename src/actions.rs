@@ -32,7 +32,7 @@ impl App {
             return; // target ids can't be checked yet; the catalog thread repaints when it lands
         }
         while let Some(front) = self.ext.front() {
-            if front.cmd.needs_confirm() && !self.store.settings.ai_autoapprove {
+            if needs_prompt(&front.cmd, front.link, self.store.settings.ai_autoapprove) {
                 break;
             }
             let req = self.ext.pop_front().unwrap();
@@ -43,7 +43,7 @@ impl App {
             let _ = req.reply.send(res);
         }
         let Some(front) = self.ext.front() else { return };
-        let cmd = front.cmd.clone();
+        let (cmd, link) = (front.cmd.clone(), front.link);
         if self.ext_preview.is_none() {
             let mut dry = cmd.clone();
             dry.args.insert("dry_run".into(), "true".into());
@@ -60,8 +60,9 @@ impl App {
             egui::Modal::new(egui::Id::new("ext_confirm")).frame(egui::Frame::new().fill(p.card).corner_radius(p.r()).inner_margin(egui::Margin::same(24)).stroke(egui::Stroke::new(1.0_f32, p.accent))).show(ctx, |ui| {
                 ui.set_width(480.0);
                 ui.horizontal(|ui| {
-                    ui.label(crate::theme::txt(egui_phosphor::regular::ROBOT, 26.0, p.accent));
-                    ui.label(crate::theme::btxt("An assistant wants to make a change", 18.0, p.text));
+                    let (icon, head) = if link { (egui_phosphor::regular::LINK, "A glyph:// link wants to make a change") } else { (egui_phosphor::regular::ROBOT, "An assistant wants to make a change") };
+                    ui.label(crate::theme::txt(icon, 26.0, p.accent));
+                    ui.label(crate::theme::btxt(head, 18.0, p.text));
                 });
                 ui.add_space(6.0);
                 ui.label(crate::theme::btxt(title, 15.0, p.text));
@@ -511,6 +512,10 @@ impl App {
                     Some(false) => {
                         let n = self.store.live.painted.len();
                         self.live_off();
+                        let left = self.store.live.painted.len();
+                        if left > 0 {
+                            return Err(self.take_error(&format!("{left} folder(s) couldn't be put back")));
+                        }
                         Ok(json!({"enabled": false, "restored": n}))
                     }
                     Some(true) => {
@@ -565,6 +570,13 @@ impl App {
             other => Err(format!("Unknown action `{other}`. Use actions.list to see them all.")),
         }
     }
+}
+
+/// Whether an outside request waits for the user's Allow. Links (which any web page or file can
+/// open) always do when they'd change Windows; the "let assistants apply changes" setting covers
+/// only assistants and scripts talking to the bridge.
+fn needs_prompt(c: &Cmd, link: bool, autoapprove: bool) -> bool {
+    c.needs_confirm() && (link || !autoapprove)
 }
 
 /// Whether an export writes into a folder: several artboards always do (a path that names an
@@ -626,6 +638,19 @@ fn load_path(path: &str) -> Result<image::RgbaImage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_always_ask_before_changing_windows() {
+        let reset = Cmd::parse("glyph://icon.reset_all").unwrap();
+        assert!(needs_prompt(&reset, true, true), "auto-approve never covers links");
+        assert!(needs_prompt(&reset, true, false));
+        assert!(!needs_prompt(&reset, false, true), "assistants follow the setting");
+        assert!(needs_prompt(&reset, false, false));
+        let nav = Cmd::parse("glyph://nav.editor").unwrap();
+        assert!(!needs_prompt(&nav, true, false), "read-only links run at once");
+        let preview = Cmd::parse("glyph://icon.reset_all?preview_only=true").unwrap();
+        assert!(!needs_prompt(&preview, true, false), "a preview changes nothing");
+    }
 
     #[test]
     fn artboard_picks() {

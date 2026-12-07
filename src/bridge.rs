@@ -2,7 +2,7 @@
 //! the secret token from %APPDATA%\Glyph\bridge.json (readable only by this Windows user) and
 //! are handed to the UI thread, which runs them through [`App::run`](crate::app::App) — with the
 //! Allow/Deny prompt for anything that changes Windows. Clients live in mcp.rs.
-pub use crate::mcp::{call, mcp_config, mcp_main, PORT};
+pub use crate::mcp::{call, call_link, mcp_config, mcp_main, PORT};
 use crate::registry::Cmd;
 use crate::state;
 use eframe::egui;
@@ -26,6 +26,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Request {
     pub cmd: Cmd,
+    /// From a `glyph://` link or "Edit with Glyph": always confirmed before changing Windows.
+    pub link: bool,
     pub reply: Sender<Result<Value, String>>,
 }
 
@@ -104,8 +106,9 @@ fn handle(stream: TcpStream, tx: &Sender<Request>, token: &str, ctx: &egui::Cont
                 return Err((-32001, "Wrong or missing token".into()));
             }
             let cmd = Cmd::from_json(p["code"].as_str().unwrap_or(""), &p["args"]).map_err(|e| (-32602, e))?;
+            let link = p["source"].as_str() == Some(crate::mcp::SOURCE_LINK);
             let (rtx, rrx) = channel();
-            tx.send(Request { cmd, reply: rtx }).map_err(|_| (-32000, "Glyph is closing".to_string()))?;
+            tx.send(Request { cmd, link, reply: rtx }).map_err(|_| (-32000, "Glyph is closing".to_string()))?;
             ctx.request_repaint();
             // shortcut: a minimized window may not repaint, so requests can wait until it's shown; fine for an interactive app.
             rrx.recv_timeout(Duration::from_secs(300)).map_err(|_| (-32000, "Timed out waiting for Glyph (is a confirmation waiting?)".to_string()))?.map_err(|e| (-32000, e))
@@ -123,7 +126,7 @@ fn handle(stream: TcpStream, tx: &Sender<Request>, token: &str, ctx: &egui::Cont
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::call_at;
+    use crate::mcp::send_at;
 
     #[test]
     fn bridge_rejects_wrong_token_and_runs_valid_requests() {
@@ -134,14 +137,16 @@ mod tests {
         // a fake UI thread answering requests
         std::thread::spawn(move || {
             while let Ok(r) = rx.recv() {
-                let _ = r.reply.send(if r.cmd.code == "state.summary" { Ok(json!({"ok": r.cmd.code})) } else { Err("nope".into()) });
+                let _ = r.reply.send(if r.cmd.code == "state.summary" { Ok(json!({"ok": r.cmd.code, "link": r.link})) } else { Err("nope".into()) });
             }
         });
-        let bad = call_at(addr, "guess", &Cmd::new("state.summary")).unwrap();
+        let bad = send_at(addr, "guess", &Cmd::new("state.summary"), false).unwrap();
         assert!(bad.unwrap_err().contains("token"));
-        let good = call_at(addr, "s3cret", &Cmd::new("state.summary")).unwrap().unwrap();
-        assert_eq!(good["ok"], "state.summary");
-        let alias = call_at(addr, "s3cret", &Cmd::new("icon.reset")).unwrap();
+        let good = send_at(addr, "s3cret", &Cmd::new("state.summary"), false).unwrap().unwrap();
+        assert_eq!((&good["ok"], &good["link"]), (&json!("state.summary"), &json!(false)));
+        let link = send_at(addr, "s3cret", &Cmd::new("state.summary"), true).unwrap().unwrap();
+        assert_eq!(link["link"], true, "links are marked so the app always asks before changes");
+        let alias = send_at(addr, "s3cret", &Cmd::new("icon.reset"), false).unwrap();
         assert_eq!(alias.unwrap_err(), "nope", "action errors come back as JSON-RPC errors");
     }
 

@@ -794,7 +794,7 @@ impl App {
     /// The provider for the engine picked in Settings, or why it can't run yet.
     pub fn build_engine(&self) -> Result<Arc<dyn IconStylizerProvider>, String> {
         let s = &self.store.settings;
-        let cfg = crate::ai::Config { comfy_url: s.comfy_url.clone(), comfy_workflow: s.comfy_workflow.clone() };
+        let cfg = crate::ai::Config { openai_model: s.openai_model.clone(), comfy_url: s.comfy_url.clone(), comfy_workflow: s.comfy_workflow.clone() };
         crate::ai::provider(s.ai_engine, &cfg, crate::winsys::cred_get, Arc::new(crate::ai::Net::new()))
     }
 

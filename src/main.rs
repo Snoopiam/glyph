@@ -57,13 +57,23 @@ fn main() -> eframe::Result<()> {
     let link = arg("--uri").map(|u| actions::Cmd::parse(&u)).or_else(|| arg("--edit").map(|p| Ok(actions::Cmd::new("editor.load").with("path", p))));
     // a link that doesn't parse still opens Glyph, which says what was wrong (not silently dropped)
     let startup = match link {
-        Some(Ok(cmd)) => match bridge::call(&cmd) {
+        Some(Ok(cmd)) => match bridge::call_link(&cmd) {
             Ok(_) => std::process::exit(0),
             Err(_) => Some(Ok(cmd)),
         },
         Some(Err(e)) => Some(Err(e)),
         None => None,
     };
+
+    // one Glyph at a time: a second copy would keep its own list of changes and overwrite the
+    // first one's backups when it saves. Bring the open window forward instead.
+    if shot.is_none() {
+        let wait = if args.iter().any(|a| a == winsys::AFTER_RESTART) { std::time::Duration::from_secs(15) } else { std::time::Duration::ZERO };
+        if !winsys::single_instance(wait) {
+            winsys::show_running_glyph();
+            std::process::exit(0);
+        }
+    }
 
     let icon = brand::app_icon(64);
     let mut vp = egui::ViewportBuilder::default().with_title(brand::TITLE).with_inner_size([1440.0, 900.0]).with_min_inner_size([980.0, 640.0]).with_decorations(false).with_icon(egui::IconData {
