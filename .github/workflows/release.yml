@@ -84,6 +84,9 @@ jobs:
         with:
           name: Glyph ${{ github.ref_name }}
           generate_release_notes: true
+          # still being polished: releases stay pre-releases (never "Latest") until this is removed
+          prerelease: true
+          make_latest: false
           files: |
             ${{ steps.pkg.outputs.setup }}
             ${{ steps.pkg.outputs.setup }}.sha256
