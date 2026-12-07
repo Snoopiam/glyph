@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Roadmap
+    url: https://github.com/Snoopiam/glyph/blob/main/ROADMAP.md
+    about: See what's planned (macOS and Android come after the Windows app).
